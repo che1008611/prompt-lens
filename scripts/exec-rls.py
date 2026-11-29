@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Execute SQL on Supabase using psycopg2"""
 
+import os
 import psycopg2
 
-# Database credentials
-DB_HOST = "db.vxlwqiohliynbtjwivte.supabase.co"
-DB_PORT = 5432
-DB_NAME = "postgres"
-DB_USER = "postgres"
-DB_PASSWORD = "20070729rjc131"
+# Database credentials from environment
+DB_HOST = os.environ.get("PGHOST", "")
+DB_PORT = int(os.environ.get("PGPORT", "5432"))
+DB_NAME = os.environ.get("PGDATABASE", "postgres")
+DB_USER = os.environ.get("PGUSER", "postgres")
+DB_PASSWORD = os.environ.get("PGPASSWORD", "")
 
 # SQL statements to execute
 SQL = """

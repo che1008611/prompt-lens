@@ -1,10 +1,12 @@
 /**
  * 视频生成 Provider 抽象层
- * 支持 KIE 与 Infistar 的独立模型和接口
+ * 支持多 provider 扩展：Kie.ai, Runway, Pika, Luma 等
  */
 
-import { createProviderVideo, getProviderVideoStatus } from "./video-client";
-import type { UserProvider } from "./providers";
+import { decryptApiKey, isValidEncryptedKey } from "@/lib/utils/encryption";
+import { db, userApiKeys } from "@/lib/db";
+import { and, desc, eq } from "drizzle-orm";
+import { buildVideoModelPayload, isVeoModel } from "./video-models";
 
 // ============ 类型定义 ============
 
@@ -15,12 +17,13 @@ export type VideoGenerationStatus =
   | "failed";
 
 export interface CreateVideoTaskInput {
+  model: string;
   prompt: string;
-  duration?: number;
-  resolution?: string;
+  duration: number;
+  resolution: string;
+  aspectRatio: string;
+  referenceImageUrls?: string[];
   negativePrompt?: string;
-  model?: string;
-  aspectRatio?: string;
 }
 
 export interface NormalizedVideoTaskStatus {
@@ -44,48 +47,183 @@ export interface VideoProvider {
 
 // ============ Provider 名称枚举 ============
 
-export type VideoProviderName = UserProvider;
+export type VideoProviderName = "kie" | "runway" | "pika" | "luma";
 
-// ============ 供应商实现 ============
+// ============ 帮助函数 ============
 
-export const DEFAULT_KIE_VIDEO_MODEL = "bytedance/seedance-2-fast";
+export function decodeStoredApiKey(storedApiKey: string): string | undefined {
+  const trimmed = storedApiKey.trim();
+  if (!trimmed) return undefined;
+  if (!isValidEncryptedKey(trimmed)) return trimmed;
 
-export class ConfiguredVideoProvider implements VideoProvider {
+  try {
+    const decrypted = decryptApiKey(trimmed).trim();
+    return decrypted || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function getUserProviderApiKey(
+  userId: string,
+  provider: VideoProviderName
+): Promise<string | undefined> {
+  try {
+    const records = await db.query.userApiKeys.findMany({
+      where: and(
+        eq(userApiKeys.userId, userId),
+        eq(userApiKeys.provider, provider as any),
+        eq(userApiKeys.isActive, true)
+      ),
+      orderBy: [desc(userApiKeys.updatedAt), desc(userApiKeys.createdAt)],
+    });
+
+    for (const record of records) {
+      const apiKey = decodeStoredApiKey(record.apiKey);
+      if (apiKey) return apiKey;
+    }
+  } catch (e) {
+    console.error(`[video-provider] Failed to get ${provider} API key for user:`, e);
+  }
+  return undefined;
+}
+
+// ============ Kie.ai Provider ============
+
+const KIE_API_BASE_URL = process.env.KIE_API_BASE_URL || "https://api.kie.ai";
+
+function kieBuildHeaders(apiKey: string) {
+  return {
+    Authorization: `Bearer ${apiKey}`,
+    "Content-Type": "application/json",
+  };
+}
+
+function parseResultJson(resultJson: unknown): Record<string, unknown> {
+  if (!resultJson) return {};
+  if (typeof resultJson === "object") return resultJson as Record<string, unknown>;
+  if (typeof resultJson !== "string") return {};
+  try {
+    return JSON.parse(resultJson) as Record<string, unknown>;
+  } catch {
+    return {};
+  }
+}
+
+function firstString(value: unknown): string | undefined {
+  if (typeof value === "string" && value.length > 0) return value;
+  if (Array.isArray(value)) {
+    return value.find((item): item is string => typeof item === "string" && item.length > 0);
+  }
+  return undefined;
+}
+
+function extractVideoUrl(data: any): string | undefined {
+  const result = parseResultJson(data?.resultJson);
+  return (
+    firstString(result.resultUrls) ||
+    firstString(result.videoUrls) ||
+    firstString(result.urls) ||
+    firstString(result.url) ||
+    firstString(data?.videoUrl) ||
+    firstString(data?.url) ||
+    firstString(data?.response?.resultUrls) ||
+    firstString(data?.response?.originUrls)
+  );
+}
+
+export class KieVideoProvider implements VideoProvider {
+  readonly name = "kie" as const;
   private apiKey: string;
 
-  constructor(readonly name: UserProvider, apiKey: string) {
+  constructor(apiKey: string) {
+    if (!apiKey.trim()) throw new Error("Personal KIE API key is required");
     this.apiKey = apiKey;
   }
 
   async createTask(input: CreateVideoTaskInput): Promise<VideoTaskResult> {
-    const result = await createProviderVideo(this.name, {
-      prompt: input.prompt,
-      duration: input.duration,
-      resolution: input.resolution,
-      negativePrompt: input.negativePrompt,
-      model: input.model || (this.name === "infistar" ? "doubao-seedance-2.0-mini" : DEFAULT_KIE_VIDEO_MODEL),
-      aspectRatio: input.aspectRatio,
-    }, this.apiKey);
+    const payload = buildVideoModelPayload(input);
 
-    return { taskId: result.taskId, raw: result.raw };
+    const endpoint = isVeoModel(input.model) ? "/api/v1/veo/generate" : "/api/v1/jobs/createTask";
+    const response = await fetch(`${KIE_API_BASE_URL}${endpoint}`, {
+      method: "POST",
+      signal: AbortSignal.timeout(30000),
+      headers: kieBuildHeaders(this.apiKey),
+      body: JSON.stringify(payload),
+    });
+
+    const data = await response.json().catch(() => null);
+    const taskId = data?.data?.taskId || data?.data?.task_id || data?.taskId || data?.task_id;
+
+    if (!response.ok || data?.code !== 200 || !taskId) {
+      throw new Error(data?.msg || data?.message || `Kie task creation failed (${response.status})`);
+    }
+
+    return { taskId, raw: data };
   }
 
   async getStatus(taskId: string, model?: string | null): Promise<NormalizedVideoTaskStatus> {
-    const status = await getProviderVideoStatus(this.name, taskId, model, this.apiKey);
-    if (status.state === "success") {
-      return { status: status.videoUrl ? "completed" : "processing", videoUrl: status.videoUrl, raw: status.raw };
+    const veo = isVeoModel(model);
+    const url = new URL(`${KIE_API_BASE_URL}${veo ? "/api/v1/veo/record-info" : "/api/v1/jobs/recordInfo"}`);
+    url.searchParams.set("taskId", taskId);
+
+    const response = await fetch(url, { headers: kieBuildHeaders(this.apiKey), signal: AbortSignal.timeout(30000) });
+    const body = await response.json().catch(() => null);
+
+    if (!response.ok || (body?.code !== undefined && body.code !== 200)) {
+      throw new Error(body?.msg || body?.message || `Kie status query failed (${response.status})`);
     }
-    if (status.state === "fail") {
-      return { status: "failed", error: status.error || "Video generation failed", raw: status.raw };
+
+    const data = body?.data || body;
+    if (veo) {
+      const flag = Number(data?.successFlag);
+      if (flag === 1) {
+        const videoUrl = extractVideoUrl(data);
+        return { status: videoUrl ? "completed" : "processing", videoUrl, raw: body };
+      }
+      if (flag === 2 || flag === 3) {
+        return { status: "failed", error: data?.errorMessage || data?.failMsg || "Veo generation failed", raw: body };
+      }
+      return { status: "processing", raw: body };
     }
-    return { status: "processing", raw: status.raw };
+    const state = String(data?.state || data?.status || "").toLowerCase();
+
+    if (state === "success" || state === "completed" || state === "done") {
+      const videoUrl = extractVideoUrl(data);
+      return { status: videoUrl ? "completed" : "processing", progress: data?.progress, videoUrl, raw: body };
+    }
+
+    if (state === "fail" || state === "failed" || state === "error") {
+      return {
+        status: "failed",
+        progress: data?.progress,
+        error: data?.failMsg || data?.error || body?.msg || "Video generation failed",
+        raw: body,
+      };
+    }
+
+    return {
+      status: state === "waiting" || state === "queuing" ? "pending" : "processing",
+      progress: data?.progress,
+      raw: body,
+    };
   }
 }
 
 // ============ Provider 工厂 ============
 
 export function createVideoProvider(name: VideoProviderName, apiKey: string): VideoProvider {
-  return new ConfiguredVideoProvider(name, apiKey);
+  switch (name) {
+    case "kie":
+      return new KieVideoProvider(apiKey);
+    // 以后扩展：
+    // case "runway":
+    //   return new RunwayVideoProvider(apiKey);
+    // case "pika":
+    //   return new PikaVideoProvider(apiKey);
+    default:
+      throw new Error(`Unsupported video provider: ${name}`);
+  }
 }
 
 // 默认 provider

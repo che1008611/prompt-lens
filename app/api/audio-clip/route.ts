@@ -27,12 +27,7 @@ interface ClipSegment {
   end: number;
 }
 
-export async function POST() {
-  return NextResponse.json({ error: "FEATURE_NOT_AVAILABLE" }, { status: 410 });
-}
-
-// Deferred until ownership and media-fetch boundaries have been implemented.
-async function deferredPOST(request: NextRequest) {
+export async function POST(request: NextRequest) {
   let tempDir: string | null = null;
 
   try {
@@ -51,11 +46,6 @@ async function deferredPOST(request: NextRequest) {
         { status: 400 }
       );
     }
-
-  try {
-  } catch (error) {
-    throw error;
-  }
 
     // 创建临时目录
     tempDir = path.join(process.cwd(), "temp_video_clip", randomUUID());

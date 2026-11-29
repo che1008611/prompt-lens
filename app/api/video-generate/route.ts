@@ -1,50 +1,16 @@
 import { NextRequest, NextResponse } from "next/server";
-import { assertPromptAllowed, promptModerationHttpFailure } from "@/lib/safety/waffo-prompt-scan";
 import { auth } from "@/lib/auth";
 import {
   createVideoProvider,
-  DEFAULT_KIE_VIDEO_MODEL,
+  getUserProviderApiKey,
   DEFAULT_VIDEO_PROVIDER,
-} from "@/lib/ai/video-provider";
+} from "@/lib/ai/video-generator";
 import { checkRateLimit } from "@/lib/utils/rate-limit";
 import { db, videoGeneration } from "@/lib/db";
 import { and, desc, eq } from "drizzle-orm";
-import { getModelById, routeModel, type ModelRegistryEntry } from "@/lib/ai/model-registry";
-import { resolveApiKeyForFeature } from "@/lib/billing/platform-access";
-import { generationKeyFingerprint } from "@/lib/billing/generation-key";
-import { kieErrorResponse } from "@/lib/reference-video/kie-veo";
-import { publicVideoRecord } from "@/lib/safety/video-output-delivery";
+import { videoGenerationInput } from "@/lib/ai/video-models";
 
 const VIDEO_GENERATE_LIMIT = { limit: 3, windowMs: 60000 };
-const MIN_VIDEO_DURATION = 4;
-
-function selectedGenerationModel(value: unknown, provider: "kie" | "infistar") {
-  if (typeof value === "string" && value.trim() && value.trim() !== "auto") {
-    const model = getModelById(value.trim());
-    if (model?.category === "video_generation" && model.provider === provider) return model;
-    throw new Error("MODEL_UNAVAILABLE");
-  }
-  return routeModel({ category: "video_generation", provider, priority: "balanced", requiredCapabilities: ["text"] });
-}
-
-function parseAspectRatio(value: unknown, model: ModelRegistryEntry | null | undefined) {
-  const supported = model?.aspectRatios?.length ? model.aspectRatios : ["16:9"];
-  if (value === "auto") return undefined;
-  if (typeof value === "string" && supported.includes(value)) return value;
-  return supported[0];
-}
-
-function parseDuration(value: unknown, model: ModelRegistryEntry | null | undefined) {
-  const max = Math.max(1, Math.round(model?.maxDuration || 10));
-  const min = Math.min(MIN_VIDEO_DURATION, max);
-  const parsed = typeof value === "number"
-    ? value
-    : typeof value === "string"
-      ? Number.parseInt(value, 10)
-      : Number.NaN;
-  const requested = Number.isFinite(parsed) ? Math.round(parsed) : Math.min(10, max);
-  return Math.min(max, Math.max(min, requested));
-}
 
 export async function POST(request: NextRequest) {
   try {
@@ -53,7 +19,7 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
-    const { allowed, resetIn } = await checkRateLimit(
+    const { allowed, resetIn } = checkRateLimit(
       `video-generate:${session.user.id}`,
       VIDEO_GENERATE_LIMIT.limit,
       VIDEO_GENERATE_LIMIT.windowMs
@@ -67,41 +33,20 @@ export async function POST(request: NextRequest) {
     }
 
     const body = await request.json().catch(() => null);
-    const commercialEnabled = process.env.COMMERCIAL_CONSUMPTION_ENABLED === "true";
-    if (commercialEnabled && body?.payer !== "byok") {
-      return NextResponse.json({ error: "Confirm a commercial quote before generation", code: "COMMERCIAL_QUOTE_REQUIRED" }, { status: 409 });
+    const parsed = videoGenerationInput.safeParse(body);
+    if (!parsed.success) {
+      return NextResponse.json({ error: parsed.error.issues[0]?.message || "Invalid generation settings" }, { status: 400 });
     }
-    const prompt = typeof body?.prompt === "string" ? body.prompt.trim() : "";
-    if (!prompt) {
-      return NextResponse.json({ error: "Missing prompt" }, { status: 400 });
-    }
+    const { prompt, provider, model, duration: normalizedDuration, resolution, negativePrompt } = parsed.data;
 
-    const keyAccess = await resolveApiKeyForFeature(session.user.id, { allowPaidPlatformKey: false });
-    const provider = keyAccess.provider || DEFAULT_VIDEO_PROVIDER;
-
-    const selectedModel = selectedGenerationModel(body?.model || body?.modelId, provider);
-    const normalizedDuration = parseDuration(body?.duration, selectedModel);
-    const aspectRatio = parseAspectRatio(body?.aspectRatio, selectedModel);
-    const resolution = typeof body?.resolution === "string" ? body.resolution : undefined;
-    const negativePrompt = typeof body?.negativePrompt === "string" ? body.negativePrompt : undefined;
-    const model = selectedModel?.providerModelId || (provider === "infistar" ? "doubao-seedance-2.0-mini" : DEFAULT_KIE_VIDEO_MODEL);
-
-    if (!keyAccess.apiKey || (commercialEnabled && keyAccess.source !== "user")) {
-      return NextResponse.json({ error: "视频生成需要先在设置里配置你自己的 Infistar 或 KIE API Key。平台不再提供视频生成额度。", code: "KIE_BYOK_REQUIRED" }, { status: 402 });
+    // 获取用户配置的 provider API Key
+    const userApiKey = await getUserProviderApiKey(session.user.id, provider as any);
+    if (!userApiKey?.trim()) {
+      return NextResponse.json({ error: "请先在设置中配置你自己的 KIE API Key，视频生成不使用平台额度", code: "PERSONAL_API_KEY_REQUIRED" }, { status: 403 });
     }
 
-
-    if (selectedModel && selectedModel.provider !== provider) return NextResponse.json({ error: "请选择当前供应商支持的模型。" }, { status: 400 });
-    await assertPromptAllowed([prompt, negativePrompt].filter(Boolean).join("\n"), { userId: session.user.id });
-    const videoProvider = createVideoProvider(provider, keyAccess.apiKey);
-    const result = await videoProvider.createTask({
-      prompt,
-      duration: normalizedDuration,
-      resolution,
-      negativePrompt,
-      model,
-      aspectRatio,
-    });
+    const videoProvider = createVideoProvider(provider, userApiKey);
+    const result = await videoProvider.createTask(parsed.data);
 
     const records = await db
       .insert(videoGeneration)
@@ -115,28 +60,21 @@ export async function POST(request: NextRequest) {
         model,
         provider,
         status: "pending",
-        rawResponse: { ...(result.raw as Record<string, unknown>), billing: { provider, keySource: keyAccess.source, keyFingerprint: generationKeyFingerprint(keyAccess.apiKey), chargedCredits: 0 } },
+        rawResponse: result.raw as any,
       })
       .returning();
-
 
     return NextResponse.json({
       success: true,
       taskId: result.taskId,
       record: records[0],
       provider,
-      billing: { provider, keySource: keyAccess.source, keyFingerprint: generationKeyFingerprint(keyAccess.apiKey), chargedCredits: 0 },
     });
-  } catch (error: unknown) {
-    const moderation = promptModerationHttpFailure(error);
-    if (moderation) return NextResponse.json(moderation.body, { status: moderation.status });
+  } catch (error: any) {
     console.error("[video-generate] Error:", error);
-    const kieError = kieErrorResponse(error);
-    if (kieError) return NextResponse.json(kieError.body, { status: kieError.status });
-    const message = error instanceof Error ? error.message : "Video generation task creation failed";
-    const status = message.includes("KIE_API_KEY") ? 500 : 502;
+    const status = error?.message?.includes("KIE_API_KEY") ? 500 : 502;
     return NextResponse.json(
-      { error: message },
+      { error: error?.message || "Video generation task creation failed" },
       { status }
     );
   }
@@ -147,6 +85,11 @@ export async function GET(request: NextRequest) {
     const session = await auth.api.getSession({ headers: request.headers });
     if (!session?.user) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    }
+
+    if (request.nextUrl.searchParams.get("access") === "true") {
+      const apiKey = await getUserProviderApiKey(session.user.id, DEFAULT_VIDEO_PROVIDER);
+      return NextResponse.json({ hasOwnApiKey: Boolean(apiKey?.trim()) }, { headers: { "Cache-Control": "no-store" } });
     }
 
     const taskId = request.nextUrl.searchParams.get("taskId");
@@ -162,7 +105,7 @@ export async function GET(request: NextRequest) {
         return NextResponse.json({ error: "Record not found" }, { status: 404 });
       }
 
-      return NextResponse.json({ record: publicVideoRecord(record) });
+      return NextResponse.json({ record });
     }
 
     const records = await db.query.videoGeneration.findMany({
@@ -171,10 +114,9 @@ export async function GET(request: NextRequest) {
       limit: 20,
     });
 
-    return NextResponse.json({ records: records.map(publicVideoRecord) });
+    return NextResponse.json({ records });
   } catch (error) {
     console.error("[video-generate/list] Error:", error);
     return NextResponse.json({ error: "Internal server error" }, { status: 500 });
   }
 }
-

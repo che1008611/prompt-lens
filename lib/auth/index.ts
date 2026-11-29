@@ -3,28 +3,22 @@ import { account, session, user, verification } from "@/lib/db/schema";
 import { betterAuth } from "better-auth";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import { nextCookies } from "better-auth/next-js";
-import { admin } from "better-auth/plugins";
-import { emailOTP } from "better-auth/plugins/email-otp";
+import { admin, anonymous } from "better-auth/plugins";
 import { eq } from "drizzle-orm";
-import { sendOtpEmail } from "@/lib/email/send-otp-email";
-import { sendWelcomeEmail, welcomeEmailEnabled } from "@/lib/email/send-welcome-email";
-import { isOwnerEmail } from "@/lib/auth/admin-policy";
-import { authCookieOptions } from "@/lib/auth/session-cookies";
 
 // 配置代理（仅本地开发环境使用，禁止在生产环境使用）
 const isLocalDev = process.env.NODE_ENV === "development";
 const proxyUrl = isLocalDev ? (process.env.HTTPS_PROXY || process.env.HTTP_PROXY || "http://127.0.0.1:7897") : undefined;
 
 if (proxyUrl) {
-  void import("undici")
-    .then(({ setGlobalDispatcher, ProxyAgent }) => {
-      const agent = new ProxyAgent(proxyUrl);
-      setGlobalDispatcher(agent);
-      console.log("[Auth] Proxy enabled (local dev only):", proxyUrl);
-    })
-    .catch((error) => {
-      console.warn("[Auth] Failed to set up proxy:", error);
-    });
+  try {
+    const { setGlobalDispatcher, ProxyAgent } = require("undici");
+    const agent = new ProxyAgent(proxyUrl);
+    setGlobalDispatcher(agent);
+    console.log("[Auth] Proxy enabled (local dev only):", proxyUrl);
+  } catch (error) {
+    console.warn("[Auth] Failed to set up proxy:", error);
+  }
 }
 
 // Get base URL - support dynamic port for development
@@ -44,7 +38,7 @@ export const auth = betterAuth({
   baseURL: getBaseURL(),
   secret: process.env.BETTER_AUTH_SECRET,
   session: {
-    expiresIn: 60 * 60 * 24 * 30, // 30 days
+    expiresIn: 60 * 60 * 24 * 7, // 7 days
     updateAge: 60 * 60 * 24, // Update session every 24 hours
     freshAge: 60 * 5, // Consider session fresh for 5 minutes
     cookieCache: {
@@ -53,9 +47,13 @@ export const auth = betterAuth({
     },
   },
   advanced: {
-    ...authCookieOptions,
     database: {
       generateId: () => crypto.randomUUID(),
+    },
+    cookies: {
+      sessionToken: {
+        name: "better-auth.session_token",
+      },
     },
   },
   account: {
@@ -66,7 +64,7 @@ export const auth = betterAuth({
   },
   user: {
     deleteUser: {
-      enabled: false,
+      enabled: true,
     },
   },
   database: drizzleAdapter(db, {
@@ -94,35 +92,17 @@ export const auth = betterAuth({
   databaseHooks: {
     user: {
       create: {
-        after: async (createdUser, ctx) => {
+        after: async (createdUser) => {
           // 检查是否为管理员邮箱
+          const adminEmails = (process.env.ADMIN_EMAILS || "").split(",").map(e => e.trim().toLowerCase());
+          const userEmail = createdUser.email?.toLowerCase();
 
-
-          if (isOwnerEmail(createdUser.email) && createdUser.emailVerified) {
+          if (userEmail && adminEmails.includes(userEmail)) {
             await db
               .update(user)
               .set({ role: "admin" })
               .where(eq(user.id, createdUser.id));
             console.log(`User ${createdUser.id} promoted to admin (email: ${createdUser.email})`);
-          }
-
-          if (createdUser.email && welcomeEmailEnabled()) {
-            const welcomeEmail = sendWelcomeEmail({
-              email: createdUser.email,
-              name: createdUser.name,
-              headers: ctx?.request?.headers,
-            }).catch((error) => {
-              console.error("[Email] Failed to send welcome email", {
-                userId: createdUser.id,
-                error: error instanceof Error ? error.message : "Unknown error",
-              });
-            });
-
-            if (ctx?.context.runInBackgroundOrAwait) {
-              await ctx.context.runInBackgroundOrAwait(welcomeEmail);
-            } else {
-              await welcomeEmail;
-            }
           }
         },
       },
@@ -130,47 +110,23 @@ export const auth = betterAuth({
   },
   trustedOrigins: [
     "http://localhost:3000",
-    "http://localhost:3001",
-    "http://localhost:3002",
-    "http://localhost:3003",
     "https://prompt-lens.cc.cd",
     process.env.NEXT_PUBLIC_SITE_URL || "",
     process.env.NEXT_PUBLIC_BETTER_AUTH_URL || "",
   ].filter(Boolean),
   plugins: [
+    anonymous(),
     admin(),
-    emailOTP({
-      expiresIn: 10 * 60,
-      storeOTP: "encrypted",
-      rateLimit: {
-        window: 60,
-        max: 3,
-      },
-      sendVerificationOTP: async ({ email, otp, type }, ctx) => {
-        await sendOtpEmail({
-          email,
-          otp,
-          purpose: type,
-          headers: ctx?.request?.headers,
-        });
-      },
-    }),
     nextCookies(),
   ],
 });
 
-type CurrentUser = typeof user.$inferSelect;
-
-export function isAdminEmail(email: string | null | undefined): boolean {
-  return isOwnerEmail(email);
-}
-
-export function isAdminUserId(_userId: string | null | undefined): boolean {
-  return false;
-}
-
-export function isAdminProfile(profile: Pick<CurrentUser, "id" | "email" | "role" | "emailVerified" | "banned" | "isAnonymous"> | null | undefined): boolean {
-  return Boolean(profile && isOwnerEmail(profile.email) && profile.emailVerified && !profile.banned && !profile.isAnonymous);
+// 辅助函数：检查用户是否为管理员
+export async function isAdmin(userId: string): Promise<boolean> {
+  const currentUser = await db.query.user.findFirst({
+    where: eq(user.id, userId),
+  });
+  return currentUser?.role === "admin";
 }
 
 // 辅助函数：获取当前用户
@@ -179,22 +135,3 @@ export async function getCurrentUser(userId: string) {
     where: eq(user.id, userId),
   });
 }
-
-export async function getAdminUser(userId: string): Promise<CurrentUser | null> {
-  const currentUser = await getCurrentUser(userId);
-  if (!currentUser || !isAdminProfile(currentUser)) return null;
-  return currentUser;
-}
-
-export async function getAdminUserFromHeaders(headers: Headers): Promise<CurrentUser | null> {
-  const session = await auth.api.getSession({ headers });
-  if (!session?.user) return null;
-  if (!isOwnerEmail(session.user.email)) return null;
-  return getAdminUser(session.user.id);
-}
-
-// 辅助函数：检查用户是否为管理员
-export async function isAdmin(userId: string): Promise<boolean> {
-  return Boolean(await getAdminUser(userId));
-}
-

@@ -1,7 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { extractCorePrompt } from "@/lib/ai/prompts";
 import { formatDate, formatFileSize, truncate } from "@/lib/utils";
-import { decodeStoredApiKey } from "@/lib/byok/keys";
 
 describe("AI Analyzer", () => {
   it("should extract core prompt from result", () => {
@@ -32,16 +31,6 @@ describe("AI Analyzer", () => {
   });
 });
 
-describe("BYOK API keys", () => {
-  it("rejects legacy plaintext keys", () => {
-    expect(decodeStoredApiKey("  kie-test-key-123456  ")).toBeNull();
-  });
-
-  it("rejects an empty stored key", () => {
-    expect(decodeStoredApiKey("   ")).toBeNull();
-  });
-});
-
 describe("Utils", () => {
   it("should format date correctly", () => {
     const date = new Date("2024-01-01T12:00:00Z");
@@ -57,5 +46,37 @@ describe("Utils", () => {
   it("should truncate string correctly", () => {
     expect(truncate("hello world", 5)).toBe("hello...");
     expect(truncate("hi", 10)).toBe("hi");
+  });
+});
+
+describe("Video BYOK helpers", () => {
+  it("uses plaintext legacy API keys when present", async () => {
+    const { decodeStoredApiKey } = await import("@/lib/ai/video-provider");
+
+    expect(decodeStoredApiKey("  kie-legacy-key  ")).toBe("kie-legacy-key");
+  });
+
+  it("skips undecryptable encrypted-looking API key records", async () => {
+    const { decodeStoredApiKey } = await import("@/lib/ai/video-provider");
+
+    expect(decodeStoredApiKey("00000000000000000000000000000000:00000000000000000000000000000000:deadbeef")).toBeUndefined();
+  });
+});
+describe("Analyze quota helpers", () => {
+  it("accepts KiE as an analyze provider key", async () => {
+    const { decodeAnalyzeApiKey } = await import("@/lib/usage/trial-quota");
+
+    expect(decodeAnalyzeApiKey("  kie-analysis-key  ")).toBe("kie-analysis-key");
+  });
+  it("uses plaintext legacy analyze API keys when present", async () => {
+    const { decodeAnalyzeApiKey } = await import("@/lib/usage/trial-quota");
+
+    expect(decodeAnalyzeApiKey("  zhipu-user-key  ")).toBe("zhipu-user-key");
+  });
+
+  it("skips undecryptable encrypted-looking analyze API key records", async () => {
+    const { decodeAnalyzeApiKey } = await import("@/lib/usage/trial-quota");
+
+    expect(decodeAnalyzeApiKey("00000000000000000000000000000000:00000000000000000000000000000000:deadbeef")).toBeNull();
   });
 });

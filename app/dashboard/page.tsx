@@ -1,578 +1,471 @@
 "use client";
 
-import { useEffect, useRef, useState, type ElementType } from "react";
+import { useState, useRef, useEffect, useCallback } from "react";
 import { useSession, signOut } from "@/lib/auth/auth-client";
-import { isOwnerEmail } from "@/lib/auth/admin-policy";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { Spinner } from "@/components/ui/spinner";
 import { HistoryList } from "@/components/history-list";
 import { ApiKeySettings } from "@/components/api-key-settings";
-import { isDeferredDashboardFeature } from "@/lib/dashboard-feature-policy";
-import { ReferenceVideoComposer } from "@/components/reference-video/ReferenceVideoComposer";
-// Agent entry is paused until the module is ready for release.
-// import { CreateWithAgent } from "@/components/agent/create-with-agent";
-import { VideoWorkflowCreate } from "@/components/workflow/video-workflow-create";
-import { AdminOverviewPanel } from "@/components/admin-overview-panel";
-import { BillingAccount } from "@/components/payments/billing-account";
+import { AudioAnalyzeTab } from "@/components/audio-analyze-tab";
+import { VideoEditTab } from "@/components/video-edit-tab";
+import { VideoGenerateTab } from "@/components/video-generate-tab";
+import { FloatingChat } from "@/components/floating-chat";
+import { createImageAnalysisFrame, extractVideoFrameFiles } from "@/lib/utils/frame-extractor";
+import { uploadAnalysisFrames, uploadMediaToR2 } from "@/lib/r2-client";
 import { cn } from "@/lib/utils";
-import { Spinner } from "@/components/ui/spinner";
-import Image from "next/image";
-import Link from "next/link";
-import { useLocale, useTranslations } from "next-intl";
-import { useRouter, useSearchParams, usePathname } from "next/navigation";
-import { ChevronLeft, ChevronRight, Clock, Home, LogOut, Mic2, Scissors, Settings, Shield, Sparkles, Video, Wallet } from "lucide-react";
+import { useTranslations, useLocale } from "next-intl";
+import { useRouter } from "next/navigation";
+import type { Locale } from "@/i18n/config";
 
-type Tab = "home" | "analyze" | "audio" | "edit" | "video-gen" | "history" | "account" | "settings" | "admin";
-type FeatureTab = "analyze" | "audio" | "edit" | "video-gen";
+type Tab = "analyze" | "audio" | "edit" | "video-gen" | "history" | "settings";
+
+type TrialAccess = {
+  limit: number;
+  used: number;
+  remaining: number | null;
+  isAdmin: boolean;
+  hasOwnApiKey: boolean;
+};
 
 export default function DashboardPage() {
   const { data: session, isPending } = useSession();
-  const authenticatedUserRef = useRef<NonNullable<typeof session>["user"] | null>(null);
-  if (session?.user) authenticatedUserRef.current = session.user;
-  const sessionUser = session?.user || (isPending ? authenticatedUserRef.current : null);
   const t = useTranslations();
-  const zh = useLocale() === "zh";
+  const locale = useLocale() as Locale;
   const router = useRouter();
-  const pathname = usePathname();
-  const searchParams = useSearchParams();
-  const searchString = searchParams.toString();
-  const currentDashboardPath = searchString ? `${pathname}?${searchString}` : pathname;
-  const validTabs: Tab[] = ["home", "analyze", "audio", "edit", "video-gen", "history", "account", "settings", "admin"];
-  const authLoadingSteps = ["加载中", "加载中", "加载中"];
-  const [authLoadingStep, setAuthLoadingStep] = useState(0);
+  const [activeTab, setActiveTab] = useState<Tab>("analyze");
+
+  // 未登录时刷新 /dashboard 自动跳回登录页
+  useEffect(() => {
+    if (!isPending && !session?.user) {
+      router.replace("/login");
+    }
+  }, [isPending, session, router]);
+  const [isLoading, setIsLoading] = useState(false);
+  const [result, setResult] = useState<string | null>(null);
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [preview, setPreview] = useState<string | null>(null);
+  const [frameCount, setFrameCount] = useState(8);
+  const [analyzeMode, setAnalyzeMode] = useState<"single" | "batch">("single");
+  const [analysisModel, setAnalysisModel] = useState<
+    "platform-gemini-3.8-flash" | "kie-gemini-3.8-flash" | "kie-gemini-3.5-flash" | "kie-gemini-2.5-pro"
+  >("platform-gemini-3.8-flash");
+  const [progress, setProgress] = useState("");
+  const [historyRefreshTrigger, setHistoryRefreshTrigger] = useState(0);
+  const [isDragging, setIsDragging] = useState(false);
+  const [trialAccess, setTrialAccess] = useState<TrialAccess | null>(null);
+  const [trialAccessLoading, setTrialAccessLoading] = useState(true);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const refreshTrialAccess = useCallback(async () => {
+    if (!session?.user) return;
+    setTrialAccessLoading(true);
+    try {
+      const response = await fetch("/api/analyze/quota", { cache: "no-store" });
+      if (response.ok) setTrialAccess(await response.json());
+    } finally {
+      setTrialAccessLoading(false);
+    }
+  }, [session?.user]);
 
   useEffect(() => {
-    if (!isPending) {
-      setAuthLoadingStep(0);
+    if (activeTab === "analyze") void refreshTrialAccess();
+  }, [activeTab, refreshTrialAccess]);
+
+  const usesPlatformKey = analysisModel === "platform-gemini-3.8-flash";
+  const platformTrialExhausted = Boolean(
+    trialAccess && !trialAccess.isAdmin && trialAccess.remaining === 0,
+  );
+
+  const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setSelectedFile(file);
+    setPreview(URL.createObjectURL(file));
+    setResult(null);
+  };
+
+  const handleDrop = (e: React.DragEvent) => {
+    e.preventDefault();
+    setIsDragging(false);
+    const file = e.dataTransfer.files?.[0];
+    if (file && (file.type.startsWith("video/") || file.type.startsWith("image/"))) {
+      setSelectedFile(file);
+      setPreview(URL.createObjectURL(file));
+      setResult(null);
+    }
+  };
+
+  const handleAnalyze = async () => {
+    if (!selectedFile) return;
+    if (usesPlatformKey && platformTrialExhausted) {
+      setResult(`Error: ${t(trialAccess?.hasOwnApiKey ? "analyze.trialExhaustedWithKey" : "analyze.trialExhausted")}`);
       return;
     }
-
-    const timer = window.setInterval(() => {
-      setAuthLoadingStep((step) => (step + 1) % authLoadingSteps.length);
-    }, 900);
-
-    return () => window.clearInterval(timer);
-  }, [isPending, authLoadingSteps.length]);
-
-  const rawTab = searchParams.get("tab");
-  const activeTab: Tab = rawTab === "create" || rawTab === "projects"
-    ? "analyze"
-    : rawTab && !isDeferredDashboardFeature(rawTab) && validTabs.includes(rawTab as Tab)
-      ? (rawTab as Tab)
-      : "home";
-
-  const selectTab = (tab: Tab, extraParams?: Record<string, string>) => {
-    if (isDeferredDashboardFeature(tab)) return;
-    if (tab !== "video-gen" || !extraParams?.sceneId) {
-      setHiddenSceneReferenceImageUrl(null);
+    if (!usesPlatformKey && trialAccess && !trialAccess.hasOwnApiKey) {
+      setResult(`Error: ${t("analyze.ownKeyRequired")}`);
+      return;
     }
-    const nextParams = new URLSearchParams(searchParams.toString());
-    if (tab === "home") {
-      nextParams.delete("tab");
-      nextParams.delete("videoGenPrompt");
-      nextParams.delete("projectId");
-      nextParams.delete("sceneId");
-      nextParams.delete("versionId");
-      nextParams.delete("duration");
-      nextParams.delete("model");
-    } else {
-      nextParams.set("tab", tab);
-      if (tab !== "video-gen") {
-        nextParams.delete("videoGenPrompt");
-        nextParams.delete("projectId");
-        nextParams.delete("sceneId");
-        nextParams.delete("versionId");
-        nextParams.delete("duration");
-        nextParams.delete("model");
+    setIsLoading(true);
+    setProgress(t("analyze.extractingFrames"));
+
+    try {
+      let frameFiles: File[];
+      let mediaType: string;
+
+      if (selectedFile.type.startsWith("video/")) {
+        // 视频：在客户端提取帧
+        frameFiles = await extractVideoFrameFiles(selectedFile, frameCount, (current, total) => {
+          setProgress(t("analyze.extractingFrameProgress", { current, total }));
+        });
+        mediaType = "video";
+      } else {
+        frameFiles = [await createImageAnalysisFrame(selectedFile)];
+        mediaType = "image";
       }
-    }
-    if (extraParams) {
-      Object.entries(extraParams).forEach(([key, value]) => {
-        if (value) nextParams.set(key, value);
-        else nextParams.delete(key);
+
+      setProgress(t("analyze.uploadingFile"));
+
+      // 通过签名地址直传 R2，不经过应用服务器。
+      const uploadData = await uploadMediaToR2(selectedFile, (percentage) => {
+        setProgress(t("analyze.uploadingProgress", { percent: Math.round(percentage) }));
       });
-    }
-    const nextUrl = nextParams.toString() ? `${pathname}?${nextParams.toString()}` : pathname;
-    router.replace(nextUrl, { scroll: false });
-    if (typeof window !== "undefined") {
-      window.scrollTo({ top: 0, behavior: "smooth" });
-    }
-  };
 
-  const handleSignOut = async () => {
-    await signOut();
-    router.replace("/");
-    router.refresh();
-  };
-  const videoGenPrompt = activeTab === "video-gen" ? searchParams.get("videoGenPrompt") : null;
-  const videoGenProjectId = activeTab === "video-gen" ? searchParams.get("projectId") : null;
-  const videoGenSceneId = activeTab === "video-gen" ? searchParams.get("sceneId") : null;
-  const videoGenVersionId = activeTab === "video-gen" ? searchParams.get("versionId") : null;
-  const videoGenDuration = activeTab === "video-gen" ? Number(searchParams.get("duration") || 0) : null;
-  const videoGenModel = activeTab === "video-gen" ? searchParams.get("model") : null;
-  const [historyRefreshTrigger] = useState(0);
-  const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
-  const [hiddenSceneReferenceImageUrl, setHiddenSceneReferenceImageUrl] = useState<string | null>(null);
-  const sessionIsOwner = isOwnerEmail(sessionUser?.email);
-  const [adminConfirmed, setCanAccessAdmin] = useState(false);
-  const canAccessAdmin = sessionIsOwner && adminConfirmed;
-
-  useEffect(() => {
-    if (!isPending && sessionUser && activeTab === "admin" && !sessionIsOwner) router.replace(pathname);
-  }, [activeTab, isPending, pathname, router, sessionIsOwner, sessionUser]);
-
-  useEffect(() => {
-    if (!isPending && !sessionUser) {
-      router.replace(`/login?next=${encodeURIComponent(currentDashboardPath)}`);
-    }
-  }, [currentDashboardPath, isPending, router, sessionUser]);
-  useEffect(() => {
-    let cancelled = false;
-
-    setCanAccessAdmin(false);
-    if (isPending || !sessionUser || !sessionIsOwner) {
-      setCanAccessAdmin(false);
-      return;
-    }
-
-    fetch("/api/admin/me", { cache: "no-store" })
-      .then(async (response) => {
-        const payload = await response.json().catch(() => null);
-        if (!cancelled) setCanAccessAdmin(response.ok && payload?.isAdmin === true);
-      })
-      .catch(() => {
-        if (!cancelled) setCanAccessAdmin(false);
+      const frameUrls = await uploadAnalysisFrames(frameFiles, (current, total) => {
+        setProgress(t("analyze.uploadingFrameProgress", { current, total }));
       });
-    return () => {
-      cancelled = true;
-    };
-  }, [isPending, sessionIsOwner, sessionUser]);
 
+      setProgress(t("analyze.aiAnalyzing"));
 
-  // const handleNavigateVideoGen = (prompt: string) => {
-  //   selectTab("video-gen", { videoGenPrompt: prompt });
-  // };
+      // 发送帧给后端分析（透传当前 locale 给 AI 输出语言）
+      const analyzeRes = await fetch("/api/analyze", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mediaUrl: uploadData.url,
+          mediaType,
+          frameUrls,
+          analyzeMode,
+          analysisModel,
+          outputLanguage: locale,
+        }),
+      });
 
-  const handleWorkflowSendToGenerate = (payload: { prompt: string; projectId: string; sceneId: string; versionId: string; duration?: number; modelId?: string; hiddenReferenceImageUrl?: string }) => {
-    setHiddenSceneReferenceImageUrl(payload.hiddenReferenceImageUrl || null);
-    selectTab("video-gen", {
-      videoGenPrompt: payload.prompt,
-      projectId: payload.projectId,
-      sceneId: payload.sceneId,
-      versionId: payload.versionId,
-      duration: payload.duration ? String(Math.round(payload.duration)) : "",
-      model: payload.modelId || "",
-    });
+      const data = await analyzeRes.json().catch(() => null);
+      if (!analyzeRes.ok) {
+        if (data?.code === "TRIAL_QUOTA_EXCEEDED") {
+          setTrialAccess((current) => current ? { ...current, used: data.used, remaining: 0 } : current);
+        }
+        throw new Error(data?.error || t("analyze.analysisFailed"));
+      }
+      if (!data) throw new Error(t("analyze.analysisFailed"));
+      setResult(data.prompt);
+      setHistoryRefreshTrigger((prev) => prev + 1);
+      if (usesPlatformKey) void refreshTrialAccess();
+    } catch (error: any) {
+      setResult(`Error: ${error.message}`);
+    } finally {
+      setIsLoading(false);
+      setProgress("");
+    }
   };
 
-  const featureCards: Array<{
-    key: FeatureTab;
-    title: string;
-    description: string;
-    icon: ElementType;
-    image: string;
-    badge?: string;
-  }> = [
-    {
-      key: "analyze",
-      title: zh ? "视频分析" : "Video analysis",
-      description: zh ? "拆分镜头，提取画面细节，获得可复刻、可改写的提示词" : "Break down a reference into shots and detailed prompts you can reuse or rewrite",
-      icon: Sparkles,
-      image: "/feature-video-analysis.png",
-      badge: zh ? "最近使用" : "Last used",
-    },
-    {
-      key: "video-gen",
-      title: zh ? "视频生成" : "Video generation",
-      description: zh ? "选择模型，把提示词和参考图变成自己的视频" : "Choose a model and turn prompts and reference images into your own video",
-      icon: Video,
-      image: "/feature-video-generation.png",
-    },
-    {
-      key: "audio",
-      title: zh ? "音频分析" : "Audio analysis",
-      description: zh ? "识别语音与对白，整理片段摘要" : "Transcribe speech and dialogue into useful summaries",
-      icon: Mic2,
-      image: "/feature-audio-recognition.png",
-    },
-    {
-      key: "edit",
-      title: zh ? "视频剪辑" : "Video editing",
-      description: zh ? "描述剪辑目标，整理片段并输出成片" : "Describe your edit, refine the clips and export a finished video",
-      icon: Scissors,
-      image: "/feature-video-edit.png",
-    },
-  ];
+  const copyToClipboard = () => result && navigator.clipboard.writeText(result);
 
-  const activeFeature = featureCards.find((feature) => feature.key === activeTab);
-
-  const createTools = [
-    { key: "analyze" as Tab, label: t("dashboard.tabs.analyze"), icon: Sparkles },
-    { key: "video-gen" as Tab, label: t("dashboard.tabs.videoGen"), icon: Video },
-    { key: "audio" as Tab, label: t("dashboard.tabs.audio"), icon: Mic2 },
-    { key: "edit" as Tab, label: t("dashboard.tabs.edit"), icon: Scissors },
-  ];
-
-  const systemTools = [
-    { key: "account" as Tab, label: zh ? "账户" : "Account", icon: Wallet },
-    { key: "history" as Tab, label: t("dashboard.tabs.history"), icon: Clock },
-    { key: "settings" as Tab, label: t("dashboard.tabs.settings"), icon: Settings },
-    ...(canAccessAdmin ? [{ key: "admin" as Tab, label: zh ? "管理后台" : "Administration", icon: Shield }] : []),
-  ];
-  if (!sessionUser) {
-    return (
-      <div className="grid h-screen place-items-center bg-[var(--color-bg-base)] px-6">
-        <div className="w-full max-w-md rounded-2xl border border-[var(--color-border-default)] bg-[var(--color-bg-raised)] p-5 text-sm text-[var(--color-text-secondary)] shadow-sm">
-          <div className="flex items-center justify-between gap-3">
-            <div>
-              <p className="font-semibold text-[var(--color-text-primary)]">{authLoadingSteps[authLoadingStep]}</p>
-              <p className="mt-1 text-xs text-[var(--color-text-muted)]">请稍候</p>
-            </div>
-            <Spinner size="sm" />
-          </div>
-          <div className="mt-4 h-1.5 overflow-hidden rounded-full bg-[var(--color-bg-base)]">
-            <div className="h-full w-2/3 rounded-full bg-[#D97757] shadow-[0_0_18px_rgba(217,119,87,0.45)] transition-all duration-700 animate-pulse" />
-          </div>
-          <div className="mt-4 grid gap-2">
-            <div className="h-2.5 w-11/12 rounded-full bg-[var(--color-bg-base)] animate-pulse" />
-            <div className="h-2.5 w-8/12 rounded-full bg-[var(--color-bg-base)] animate-pulse" />
-            <div className="h-2.5 w-10/12 rounded-full bg-[var(--color-bg-base)] animate-pulse" />
-          </div>
-        </div>
-      </div>
-    );
-  }
+  const resetUpload = () => {
+    setSelectedFile(null);
+    setPreview(null);
+    setResult(null);
+    if (fileInputRef.current) fileInputRef.current.value = "";
+  };
 
   return (
-    <div className="flex h-screen bg-[var(--color-bg-base)]">
-      {/* 左侧边栏：仅在非首页的功能页显示，且可折叠 */}
-      {activeTab !== "home" && (
-        <aside
-          className={cn(
-            "hidden lg:flex flex-col border-r border-[var(--color-border-default)] bg-[var(--color-bg-raised)] transition-all duration-300",
-            isSidebarCollapsed ? "w-[72px] items-center" : "w-[240px]"
-          )}
-        >
-          <div className={cn("flex items-center", isSidebarCollapsed ? "justify-center p-4" : "justify-between p-5")}>
-            {!isSidebarCollapsed && (
-              <Link href="/" className="flex items-center gap-2">
-                <Image
-                  src="/prompt-lens-icon.png"
-                  alt="Prompt Lens"
-                  width={541}
-                  height={563}
-                  className="h-9 w-auto object-contain"
-                />
-                <span className="text-lg font-bold text-[var(--color-text-primary)]" style={{ fontFamily: "var(--font-display)" }}>
-                  {t("dashboard.appName")}
-                </span>
-              </Link>
-            )}
-            <button
-              type="button"
-              onClick={() => setIsSidebarCollapsed((prev) => !prev)}
-              className={cn(
-                "flex h-8 w-8 items-center justify-center rounded-lg text-[var(--color-text-secondary)] transition-colors hover:bg-[var(--color-bg-base)] hover:text-[var(--color-text-primary)]",
-                isSidebarCollapsed && "mt-1"
-              )}
-              aria-label={isSidebarCollapsed ? t("dashboard.sidebar.expand") : t("dashboard.sidebar.collapse")}
-            >
-              {isSidebarCollapsed ? <ChevronRight className="h-4 w-4" /> : <ChevronLeft className="h-4 w-4" />}
-            </button>
+    <div className="min-h-screen bg-anthropic">
+      {/* 顶部导航 */}
+      <header className="bg-[#F5F3EC]/90 backdrop-blur-md border-b border-[#D8D5CC] sticky top-0 z-50">
+        <div className="max-w-7xl mx-auto px-4 md:px-6 py-3 md:py-4 flex items-center justify-between">
+          <div className="flex items-center gap-2 md:gap-3">
+            <div className="w-8 md:w-9 h-8 md:h-9 rounded-lg bg-[#D97757] flex items-center justify-center shadow-sm">
+              <svg className="w-4 md:w-5 h-4 md:h-5 text-white" viewBox="0 0 32 32">
+                <path d="M16 2C10 4 6 9 5 14C4 18 5 22 7 25C9 28 13 30 16 30C19 30 23 28 25 25C27 22 28 18 27 14C26 9 22 4 16 2Z" fill="currentColor" opacity="0.9"/>
+                <path d="M16 6C12 8 9 12 8 16C7 20 9 24 11 26C13 28 16 29 16 29C16 29 19 28 21 26C23 24 25 20 24 16C23 12 20 8 16 6Z" fill="#E5685C"/>
+                <path d="M16 12C14 14 12 17 12 20C12 23 14 25 16 26C18 25 20 23 20 20C20 17 18 14 16 12Z" fill="#F0887A"/>
+                <ellipse cx="16" cy="18" rx="3" ry="2" fill="#FFCC00"/>
+              </svg>
+            </div>
+            <span className="text-base md:text-lg font-medium text-[#141413]" style={{ fontFamily: 'var(--font-heading)' }}>{t("dashboard.appName")}</span>
           </div>
 
-          <nav className={cn("flex-1 overflow-y-auto py-2 space-y-6", isSidebarCollapsed ? "px-2 w-full" : "px-3")}>
-            {!isSidebarCollapsed && (
-              <div>
-                <SidebarItem
-                  item={{ key: "home", label: t("nav.home"), icon: Home }}
-                  activeTab={activeTab}
-                  onClick={() => selectTab("home")}
-                  collapsed={isSidebarCollapsed}
-                />
-              </div>
+          <div className="flex items-center gap-2 md:gap-4">
+            {session?.user && (
+              <>
+                <div className="flex items-center gap-2">
+                  {session.user.image && (
+                    <img src={session.user.image} alt="" className="w-7 md:w-8 h-7 md:h-8 rounded-full ring-2 ring-[#D97757]/20" />
+                  )}
+                  <span className="text-sm text-[#6B6860] hidden sm:inline">{session.user.email}</span>
+                </div>
+                <Button variant="outline" size="sm" onClick={() => signOut()} className="border-[#C8C4BC] text-[#6B6860] hover:text-[#D97757] hover:border-[#D97757] rounded-lg text-xs md:text-sm">
+                  {t("auth.logout")}
+                </Button>
+              </>
             )}
+          </div>
+        </div>
+      </header>
 
-            <div>
-              {!isSidebarCollapsed && (
-                <p className="px-3 mb-2 text-xs font-semibold uppercase tracking-wider text-[var(--color-text-muted)]">
-                  {t("dashboard.sidebar.create")}
-                </p>
-              )}
-              <div className="space-y-1">
-                {createTools.map((item) => (
-                  <SidebarItem
-                    key={item.key}
-                    item={item}
-                    activeTab={activeTab}
-                    onClick={() => selectTab(item.key)}
-                    collapsed={isSidebarCollapsed}
-                  />
-                ))}
-              </div>
-            </div>
-
-            <div>
-              {!isSidebarCollapsed && (
-                <p className="px-3 mb-2 text-xs font-semibold uppercase tracking-wider text-[var(--color-text-muted)]">
-                  {t("dashboard.sidebar.system")}
-                </p>
-              )}
-              <div className="space-y-1">
-                {systemTools.map((item) => (
-                  <SidebarItem
-                    key={item.key}
-                    item={item}
-                    activeTab={activeTab}
-                    onClick={() => selectTab(item.key)}
-                    collapsed={isSidebarCollapsed}
-                  />
-                ))}
-              </div>
-            </div>
+      {/* 标签栏 - 移动端可横向滚动 */}
+      <div className="bg-[#F5F3EC]/50 border-b border-[#D8D5CC] sticky top-[52px] md:top-[65px] z-40">
+        <div className="max-w-7xl mx-0 md:mx-auto px-2 md:px-6">
+          <nav className="flex gap-1 overflow-x-auto pb-px md:pb-0 -mx-2 px-2 md:mx-0 md:px-0">
+            {[
+              { key: "analyze", label: t("dashboard.tabs.analyze") },
+              { key: "audio", label: t("dashboard.tabs.audio") },
+              { key: "edit", label: t("dashboard.tabs.edit") },
+              { key: "video-gen", label: t("dashboard.tabs.videoGen") },
+              { key: "history", label: t("dashboard.tabs.history") },
+              { key: "settings", label: t("dashboard.tabs.settings") }
+            ].map((tab) => (
+              <button
+                key={tab.key}
+                onClick={() => setActiveTab(tab.key as Tab)}
+                className={cn(
+                  "px-3 md:px-5 py-2 md:py-3 text-xs md:text-sm font-medium rounded-t-lg transition-all duration-200 whitespace-nowrap min-h-[44px]",
+                  activeTab === tab.key
+                    ? "bg-[#F5F3EC] text-[#D97757] border-t-2 border-[#D97757]"
+                    : "text-[#6B6860] hover:text-[#141413] hover:bg-[#F5F3EC]/50"
+                )}
+              >
+                {tab.label}
+              </button>
+            ))}
           </nav>
-
-          <div className={cn("border-t border-[var(--color-border-default)]", isSidebarCollapsed ? "p-2 flex justify-center" : "p-3")}>
-            {sessionUser ? (
-              <button
-                type="button"
-                onClick={() => void handleSignOut()}
-                className={cn(
-                  "flex items-center gap-3 rounded-xl text-sm font-semibold text-[var(--color-text-secondary)] transition-colors hover:bg-[var(--color-bg-base)] hover:text-[var(--color-text-primary)]",
-                  isSidebarCollapsed ? "h-9 w-9 justify-center p-0" : "w-full px-3 py-2.5"
-                )}
-                aria-label={t("auth.logout")}
-              >
-                <LogOut className="h-4 w-4" />
-                {!isSidebarCollapsed && t("auth.logout")}
-              </button>
-            ) : null}
-          </div>
-        </aside>
-      )}
-
-      {/* 移动端顶部导航 */}
-      <div className="fixed left-0 right-0 top-0 z-50 flex h-14 items-center gap-2 border-b border-[var(--color-border-default)] bg-[var(--color-bg-raised)] px-3 lg:hidden">
-        <Link href="/" className="mr-auto flex items-center gap-2">
-          <Image
-            src="/prompt-lens-icon.png"
-            alt="Prompt Lens"
-            width={541}
-            height={563}
-            className="h-8 w-auto object-contain"
-          />
-          <span className="text-base font-bold text-[var(--color-text-primary)]" style={{ fontFamily: "var(--font-display)" }}>
-            {t("dashboard.appName")}
-          </span>
-        </Link>
-        <div className="flex items-center gap-1 overflow-x-auto">
-          {[{ key: "home" as Tab, label: t("nav.home"), icon: Home }, ...createTools, ...systemTools].map((item) => {
-            const Icon = item.icon;
-            return (
-              <button
-                key={item.key}
-                type="button"
-                disabled={isDeferredDashboardFeature(item.key)}
-                title={isDeferredDashboardFeature(item.key) ? (zh ? "待开放" : "Coming soon") : undefined}
-                onClick={() => selectTab(item.key)}
-                className={cn(
-                  "flex items-center gap-1.5 whitespace-nowrap rounded-full px-3 py-1.5 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50",
-                  activeTab === item.key
-                    ? "bg-[#D97757]/10 text-[#D97757]"
-                    : "text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-base)]"
-                )}
-              >
-                {Icon && <Icon className="h-3.5 w-3.5" />}
-                {"label" in item ? item.label : ""}
-              </button>
-            );
-          })}
         </div>
       </div>
 
       {/* 主内容区 */}
-      <main className="flex-1 overflow-y-auto pt-14 lg:pt-0">
-        <div className="min-h-full px-4 py-6 md:px-8 md:py-8">
-          {activeTab === "home" && (
-            <div className="min-h-[calc(100vh-7rem)] flex flex-col justify-center">
-              <div className="hidden lg:flex items-center justify-between mb-8">
-                <Link href="/" className="flex items-center gap-2">
-                  <Image
-                    src="/prompt-lens-icon.png"
-                    alt="Prompt Lens"
-                    width={541}
-                    height={563}
-                    className="h-9 w-auto object-contain"
-                  />
-                  <span className="text-lg font-bold text-[var(--color-text-primary)]" style={{ fontFamily: "var(--font-display)" }}>
-                    {t("dashboard.appName")}
-                  </span>
-                </Link>
-                <div className="flex items-center gap-2">
-                  {canAccessAdmin ? (
+      <main className="max-w-7xl mx-auto px-3 md:px-6 py-6 md:py-8">
+        {/* 分析页面 */}
+        <div className={cn("grid grid-cols-1 lg:grid-cols-2 gap-4 md:gap-8", activeTab === "analyze" ? "block" : "hidden")}>
+          {/* 左侧：上传区域 */}
+          <Card className="bg-[#F5F3EC] border-[#D8D5CC] shadow-sm animate-fade-in">
+            <CardHeader className="pb-2 md:pb-0">
+              <CardTitle className="text-base md:text-lg text-[#141413] flex items-center gap-2 md:gap-3" style={{ fontFamily: 'var(--font-display)' }}>
+                <span className="w-8 md:w-10 h-8 md:h-10 rounded-lg md:rounded-xl bg-[#D97757]/10 flex items-center justify-center text-[#D97757]">
+                  <svg className="w-4 md:w-5 h-4 md:h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
+                    <path strokeLinecap="round" strokeLinejoin="round" d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12" />
+                  </svg>
+                </span>
+                {t("analyze.upload")}
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-4 md:space-y-5">
+              {/* 拖拽上传区域 */}
+              <div
+                onClick={() => fileInputRef.current?.click()}
+                onDragOver={(e) => { e.preventDefault(); setIsDragging(true); }}
+                onDragLeave={() => setIsDragging(false)}
+                onDrop={handleDrop}
+                className={cn(
+                  "relative border-2 border-dashed rounded-xl p-6 md:p-10 text-center cursor-pointer transition-all duration-300 min-h-[180px] md:min-h-[220px] flex flex-col items-center justify-center",
+                  isDragging ? "border-[#D97757] bg-[#D97757]/5" : "border-[#C8C4BC] hover:border-[#D97757]/50",
+                  preview && "border-transparent bg-[#ECE9E0]"
+                )}
+              >
+                {preview ? (
+                  <div className="relative">
+                    {selectedFile?.type.startsWith("video/") ? (
+                      <video src={preview} className="max-h-40 md:max-h-56 rounded-lg shadow-md" controls />
+                    ) : (
+                      <img src={preview} alt="Preview" className="max-h-40 md:max-h-56 rounded-lg shadow-md" />
+                    )}
                     <button
-                      type="button"
-                      onClick={() => selectTab("admin")}
-                      className="flex items-center gap-2 rounded-xl px-3 py-2 text-sm font-semibold text-[#D97757] transition-colors hover:bg-[var(--color-bg-raised)]"
+                      onClick={(e) => { e.stopPropagation(); resetUpload(); }}
+                      className="absolute -top-2 -right-2 w-7 h-7 bg-[#D97757] text-white rounded-full flex items-center justify-center shadow-md hover:bg-[#C96848] transition-colors"
                     >
-                      <Shield className="h-4 w-4" />
-                      {zh ? "管理后台" : "Administration"}
+                      ×
                     </button>
-                  ) : null}
-                  {sessionUser ? (
-                    <button
-                      type="button"
-                      onClick={() => void handleSignOut()}
-                      className="flex items-center gap-2 rounded-xl px-3 py-2 text-sm font-semibold text-[var(--color-text-secondary)] transition-colors hover:bg-[var(--color-bg-raised)] hover:text-[var(--color-text-primary)]"
-                    >
-                      <LogOut className="h-4 w-4" />
-                      {t("auth.logout")}
-                    </button>
-                  ) : null}
+                  </div>
+                ) : (
+                  <>
+                    <div className="w-12 md:w-16 h-12 md:h-16 mx-auto mb-3 md:mb-4 rounded-xl md:rounded-2xl bg-[#D97757]/10 flex items-center justify-center">
+                      <svg className="w-6 md:w-8 h-6 md:h-8 text-[#D97757]" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12" />
+                      </svg>
+                    </div>
+                    <p className="text-[#141413] font-medium mb-1 text-sm md:text-base">{t("analyze.dropHere")}</p>
+                    <p className="text-xs md:text-sm text-[#6B6860]">{t("analyze.uploadHint")}</p>
+                  </>
+                )}
+                <input ref={fileInputRef} type="file" accept="video/*,image/*" onChange={handleFileSelect} className="hidden" />
+              </div>
+
+              {selectedFile && (
+                <div className="flex items-center justify-between bg-[#ECE9E0] rounded-lg px-4 py-2">
+                  <span className="text-sm text-[#6B6860] truncate">{selectedFile.name}</span>
+                  <span className="text-xs text-[#D97757] bg-[#D97757]/10 px-2 py-1 rounded">{(selectedFile.size / 1024 / 1024).toFixed(2)} MB</span>
                 </div>
-              </div>
+              )}
 
-              <div className="text-center mb-10 md:mb-14">
-                <h1 className="text-4xl md:text-6xl font-bold tracking-normal text-[var(--color-text-primary)]" style={{ fontFamily: 'var(--font-display)' }}>
-                  {zh ? "开始你的创作" : "Create with AI"}
-                </h1>
-                <p className="mt-5 text-xl md:text-2xl text-[var(--color-text-secondary)]">{zh ? "从参考视频出发，或直接把创意变成画面。" : "Start with a reference or bring a new idea to life."}</p>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-6 md:gap-7">
-                {featureCards.map((feature) => {
-                  return (
-                    <button
-                      key={feature.key}
-                      type="button"
-                      disabled={isDeferredDashboardFeature(feature.key)}
-                      onClick={() => selectTab(feature.key)}
-                      className="group relative flex h-full flex-col text-left rounded-xl bg-[var(--color-bg-raised)] p-5 shadow-md ring-1 ring-[var(--color-border-default)] transition-all duration-300 enabled:hover:-translate-y-1 enabled:hover:shadow-xl enabled:hover:ring-[var(--color-accent-orange)]/35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent-orange)] disabled:cursor-not-allowed text-left"
-                    >
-                      {isDeferredDashboardFeature(feature.key) && <span className="absolute right-3 top-3 z-10 rounded-md border border-border bg-background px-2.5 py-1 text-xs font-semibold text-muted-foreground">{zh ? "待开放" : "Coming soon"}</span>}
-                      <div className="relative mb-6 aspect-[5/3] overflow-hidden rounded-xl bg-[#F3E8DA] ring-1 ring-[var(--color-border-default)]">
-                        <img
-                          src={feature.image}
-                          alt=""
-                          className="h-full w-full object-cover object-center transition-transform duration-500 group-enabled:group-hover:scale-[1.03]"
-                        />
-                        <div className="absolute inset-0 bg-gradient-to-t from-[var(--color-text-primary)]/10 via-transparent to-[var(--color-bg-raised)]/5" />
-                      </div>
-                      <h2 className="text-2xl font-bold text-[var(--color-text-primary)]" style={{ fontFamily: 'var(--font-heading)' }}>{feature.title}</h2>
-                      <p className="mt-4 min-h-[56px] text-base leading-relaxed text-[var(--color-text-secondary)]">{feature.description}</p>
-                    </button>
-                  );
-                })}
-              </div>
-
-              {/* Agent entry is paused until the module is ready for release.
-              <div className="pt-8 md:pt-12">
-                <CreateWithAgent onNavigateVideoGen={handleNavigateVideoGen} />
-              </div>
-              */}
-            </div>
-          )}
-
-          {activeTab === "edit" && activeFeature && (() => {
-            const FeatureIcon = activeFeature.icon;
-            return (
-              <div className="mb-8 flex items-center gap-4">
-                <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-[var(--color-bg-raised)] text-[#D97757] ring-1 ring-[var(--color-border-default)]">
-                  <FeatureIcon className="h-5 w-5" />
+              {/* 设置选项 */}
+              <div className="grid grid-cols-2 gap-4">
+                <div>
+                  <label className="text-sm font-medium text-[#141413] block mb-2">{t("analyze.frameCount")}</label>
+                  <Input
+                    type="number"
+                    min={1}
+                    max={30}
+                    value={frameCount}
+                    onChange={(e) => setFrameCount(Number(e.target.value))}
+                    className="border-[#C8C4BC] focus:border-[#D97757] bg-white"
+                  />
                 </div>
                 <div>
-                  <h1 className="text-2xl font-bold text-[var(--color-text-primary)]" style={{ fontFamily: 'var(--font-display)' }}>
-                    {activeFeature.title}
-                  </h1>
-                  <p className="text-sm text-[var(--color-text-secondary)]">{activeFeature.description}</p>
+                  <label className="text-sm font-medium text-[#141413] block mb-2">{t("analyze.analyzeMode")}</label>
+                  <select
+                    value={analyzeMode}
+                    onChange={(e) => setAnalyzeMode(e.target.value as any)}
+                    className="w-full h-10 px-3 border border-[#C8C4BC] rounded-lg focus:border-[#D97757] outline-none bg-white text-[#141413]"
+                  >
+                    <option value="single">{t("analyze.singleMode")}</option>
+                    <option value="batch">{t("analyze.batchMode")}</option>
+                  </select>
                 </div>
               </div>
-            );
-          })()}
 
-          {/* 分析页面 */}
-          {activeTab === "analyze" && (
-            <VideoWorkflowCreate key={searchParams.get("projectId") || "new"} initialProjectId={searchParams.get("projectId")} onSendToGenerate={handleWorkflowSendToGenerate} />
-          )}
-          {/* 音频分析页面 */}
+              <div>
+                <label className="text-sm font-medium text-[#141413] block mb-2">{t("analyze.model")}</label>
+                <select
+                  value={analysisModel}
+                  onChange={(e) => setAnalysisModel(e.target.value as typeof analysisModel)}
+                  disabled={!trialAccess?.hasOwnApiKey}
+                  className="w-full h-10 px-3 border border-[#C8C4BC] rounded-lg focus:border-[#D97757] outline-none bg-white text-[#141413]"
+                >
+                  <option value="platform-gemini-3.8-flash" disabled={platformTrialExhausted}>{t("analyze.modelPlatformFlash")}</option>
+                  <option value="kie-gemini-3.8-flash">{t("analyze.modelKie38Flash")}</option>
+                  <option value="kie-gemini-3.5-flash">{t("analyze.modelKieFlash")}</option>
+                  <option value="kie-gemini-2.5-pro">{t("analyze.modelKiePro")}</option>
+                </select>
+                {!trialAccessLoading && trialAccess && (
+                  <div className={`mt-2 flex flex-wrap items-center justify-between gap-2 text-sm ${platformTrialExhausted ? "text-[#C0453A]" : "text-[#6B6860]"}`}>
+                    <span>
+                      {trialAccess.isAdmin
+                        ? t("analyze.trialUnlimited")
+                        : platformTrialExhausted
+                          ? t(trialAccess.hasOwnApiKey ? "analyze.trialExhaustedWithKey" : "analyze.trialExhausted")
+                          : t("analyze.trialRemaining", { remaining: trialAccess.remaining, limit: trialAccess.limit })}
+                    </span>
+                    {platformTrialExhausted && !trialAccess.hasOwnApiKey && (
+                      <Button type="button" variant="outline" size="sm" onClick={() => setActiveTab("settings")}>
+                        {t("analyze.configureKieKey")}
+                      </Button>
+                    )}
+                  </div>
+                )}
+              </div>
 
-          {/* 视频剪辑页面 */}
+              <Button
+                onClick={handleAnalyze}
+                disabled={!selectedFile || isLoading || trialAccessLoading || (usesPlatformKey && platformTrialExhausted) || (!usesPlatformKey && Boolean(trialAccess && !trialAccess.hasOwnApiKey))}
+                className="w-full h-12 md:h-12 bg-[#D97757] hover:bg-[#C96848] text-white rounded-xl font-medium text-base shadow-sm hover:shadow-md transition-all min-h-[48px]"
+              >
+                {isLoading ? (
+                  <span className="flex items-center gap-2">
+                    <Spinner size="sm" className="border-white" />
+                    {progress || t("analyze.processing")}
+                  </span>
+                ) : (
+                  t("analyze.startAnalyze")
+                )}
+              </Button>
+            </CardContent>
+          </Card>
 
-          {/* 视频生成页面 */}
-          {activeTab === "video-gen" && (
-            <div className="animate-fade-in">
-              <ReferenceVideoComposer
-                sessionUserId={sessionUser.id}
-                initialPrompt={videoGenPrompt}
-                initialProjectId={videoGenProjectId}
-                initialSceneId={videoGenSceneId}
-                initialProjectVersionId={videoGenVersionId}
-                initialDuration={videoGenDuration}
-                initialModel={videoGenModel}
-                hiddenReferenceImageUrl={hiddenSceneReferenceImageUrl}
-              />
-            </div>
-          )}
-
-          {/* 历史记录页面 */}
-          {activeTab === "history" && (
-            <div className="animate-fade-in space-y-6">
-              <HistoryList refreshTrigger={historyRefreshTrigger} />
-            </div>
-          )}
-
-          {activeTab === "account" && <div className="animate-fade-in"><BillingAccount embedded /></div>}
-
-          {/* 设置页面 */}
-          {activeTab === "settings" && (
-            <div className="animate-fade-in space-y-6">
-              <ApiKeySettings />
-            </div>
-          )}
-
-          {/* 管理后台 */}
-          {activeTab === "admin" && canAccessAdmin && (
-            <div className="animate-fade-in">
-              <AdminOverviewPanel />
-            </div>
-          )}
+          {/* 右侧：结果区域 */}
+          <Card className="bg-[#F5F3EC] border-[#D8D5CC] shadow-sm animate-fade-in">
+            <CardHeader className="flex flex-row items-center justify-between pb-2 md:pb-0">
+              <CardTitle className="text-base md:text-lg text-[#141413] flex items-center gap-2 md:gap-3" style={{ fontFamily: 'var(--font-display)' }}>
+                <span className="w-8 md:w-10 h-8 md:h-10 rounded-lg md:rounded-xl bg-[#D97757]/10 flex items-center justify-center text-[#D97757]">
+                  <svg className="w-4 md:w-5 h-4 md:h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
+                    <path strokeLinecap="round" strokeLinejoin="round" d="M9.813 15.904L9 18.75l-.813-2.846a4.5 4.5 0 00-3.09-3.09L2.25 12l2.846-.813a4.5 4.5 0 003.09-3.09L9 5.25l.813 2.846a4.5 4.5 0 003.09 3.09L15.75 12l-2.846.813a4.5 4.5 0 00-3.09 3.09zM18.259 8.715L18 9.75l-.259-1.035a3.375 3.375 0 00-2.455-2.456L14.25 6l1.036-.259a3.375 3.375 0 002.455-2.456L18 2.25l.259 1.035a3.375 3.375 0 002.456 2.456L21.75 6l-1.035.259a3.375 3.375 0 00-2.456 2.456zM16.894 20.567L16.5 21.75l-.394-1.183a2.25 2.25 0 00-1.423-1.423L13.5 18.75l1.183-.394a2.25 2.25 0 001.423-1.423l.394-1.183.394 1.183a2.25 2.25 0 001.423 1.423l1.183.394-1.183.394a2.25 2.25 0 00-1.423 1.423z" />
+                  </svg>
+                </span>
+                {t("analyze.result")}
+              </CardTitle>
+              {result && (
+                <Button variant="outline" size="sm" onClick={copyToClipboard} className="border-[#C8C4BC] text-[#6B6860] hover:text-[#D97757] hover:border-[#D97757] rounded-lg text-xs md:text-sm">
+                  {t("analyze.copy")}
+                </Button>
+              )}
+            </CardHeader>
+            <CardContent>
+              {result ? (
+                <div className="bg-[#ECE9E0] rounded-xl p-4 md:p-5 max-h-[300px] md:max-h-[550px] overflow-y-auto">
+                  <pre className="whitespace-pre-wrap text-xs md:text-sm text-[#141413] font-mono leading-relaxed">{result}</pre>
+                </div>
+              ) : (
+                <div className="text-center py-10 md:py-16">
+                  <div className="w-16 md:w-20 h-16 md:h-20 mx-auto mb-3 md:4 rounded-full bg-[#D8D5CC]/30 flex items-center justify-center">
+                    <svg className="w-8 md:w-10 h-8 md:h-10 text-[#9C9890]" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+                    </svg>
+                  </div>
+                  <p className="text-[#6B6860] text-sm md:text-base">{t("analyze.noResult")}</p>
+                </div>
+              )}
+            </CardContent>
+          </Card>
         </div>
+
+        {/* 音频分析页面 */}
+        <AudioAnalyzeTab activeTab={activeTab} />
+
+        {/* 视频剪辑页面 */}
+        {activeTab === "edit" && (
+          <div className="animate-fade-in">
+            <VideoEditTab />
+          </div>
+        )}
+
+        {/* 视频生成页面 */}
+        {activeTab === "video-gen" && (
+          <div className="animate-fade-in">
+          <VideoGenerateTab onConfigureApiKey={() => setActiveTab("settings")} />
+          </div>
+        )}
+
+        {/* 历史记录页面 */}
+        {activeTab === "history" && (
+          <div className="animate-fade-in">
+            <Card className="bg-[#F5F3EC] border-[#D8D5CC] shadow-sm">
+              <CardHeader>
+                <CardTitle className="text-[#141413] flex items-center gap-3" style={{ fontFamily: 'var(--font-display)' }}>
+                  <span className="w-10 h-10 rounded-xl bg-[#D8D5CC]/30 flex items-center justify-center text-[#6B6860]">
+                    <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
+                      <path strokeLinecap="round" strokeLinejoin="round" d="M12 6.253v13m0-13C10.832 5.477 9.246 5 7.5 5S4.168 5.477 3 6.253v13C4.168 18.477 5.754 18 7.5 18s3.332.477 4.5 1.253m0-13C13.168 5.477 14.754 5 16.5 5c1.747 0 3.332.477 4.5 1.253v13C19.832 18.477 18.247 18 16.5 18c-1.746 0-3.332.477-4.5 1.253" />
+                    </svg>
+                  </span>
+                  {t("dashboard.tabs.history")}
+                </CardTitle>
+              </CardHeader>
+              <CardContent>
+                <HistoryList refreshTrigger={historyRefreshTrigger} />
+              </CardContent>
+            </Card>
+          </div>
+        )}
+
+        {/* 设置页面 */}
+        {activeTab === "settings" && (
+          <div className="animate-fade-in">
+            <ApiKeySettings />
+          </div>
+        )}
       </main>
 
+      {/* 悬浮聊天助手 */}
+      <FloatingChat />
     </div>
-  );
-}
-
-function SidebarItem({
-  item,
-  activeTab,
-  onClick,
-  collapsed = false,
-}: {
-  item: { key: Tab; label: string; icon: ElementType };
-  activeTab: Tab;
-  onClick: () => void;
-  collapsed?: boolean;
-}) {
-  const Icon = item.icon;
-  const isActive = activeTab === item.key;
-  return (
-    <button
-      type="button"
-      disabled={isDeferredDashboardFeature(item.key)}
-      onClick={onClick}
-      className={cn(
-        "flex items-center rounded-xl text-sm font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-50",
-        collapsed
-          ? "h-9 w-9 justify-center p-0"
-          : "w-full gap-3 px-3 py-2.5",
-        isActive
-          ? "bg-[#D97757]/10 text-[#D97757]"
-          : "text-[var(--color-text-secondary)] hover:bg-[var(--color-bg-base)] hover:text-[var(--color-text-primary)]"
-      )}
-      aria-label={collapsed ? item.label : undefined}
-      title={isDeferredDashboardFeature(item.key) ? `${item.label} · Coming soon / 待开放` : collapsed ? item.label : undefined}
-    >
-      <Icon className="h-4 w-4" />
-      {!collapsed && item.label}
-    </button>
   );
 }

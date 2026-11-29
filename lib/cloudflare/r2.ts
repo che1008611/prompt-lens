@@ -1,8 +1,6 @@
 import {
-  CopyObjectCommand,
   DeleteObjectCommand,
   GetObjectCommand,
-  HeadObjectCommand,
   PutObjectCommand,
   S3Client,
 } from "@aws-sdk/client-s3";
@@ -60,39 +58,23 @@ export function extractR2Key(url: string): string | null {
     if (endpoint && parsed.origin === new URL(endpoint).origin) {
       const pathname = parsed.pathname.replace(/^\/+/, "");
       const prefix = bucketName ? `${bucketName}/` : "";
-      return prefix && pathname.startsWith(prefix) ? decodeURIComponent(pathname.slice(prefix.length)) : null;
+      return prefix && pathname.startsWith(prefix) ? pathname.slice(prefix.length) : pathname;
     }
 
-    if (publicUrl) {
-      const publicBase = new URL(publicUrl);
-      const prefix = `${publicBase.pathname.replace(/\/$/, "")}/`;
-      if (parsed.origin === publicBase.origin && parsed.pathname.startsWith(prefix)) {
-        return decodeURIComponent(parsed.pathname.slice(prefix.length));
-      }
+    if (parsed.hostname.endsWith(".r2.cloudflarestorage.com")) {
+      const pathname = parsed.pathname.replace(/^\/+/, "");
+      const prefix = bucketName ? `${bucketName}/` : "";
+      return prefix && pathname.startsWith(prefix) ? pathname.slice(prefix.length) : pathname;
     }
 
+    if (publicUrl && parsed.href.startsWith(`${publicUrl}/`)) {
+      return parsed.href.slice(publicUrl.length + 1);
+    }
   } catch {
     return null;
   }
 
   return null;
-}
-
-export async function getR2ObjectSize(key: string): Promise<number | undefined> {
-  requireR2Config();
-  const response = await s3Client.send(new HeadObjectCommand({ Bucket: bucketName, Key: key }));
-  return response.ContentLength;
-}
-
-export async function copyR2Object(sourceKey: string, destinationKey: string): Promise<string> {
-  requireR2Config();
-  requirePublicUrl();
-  await s3Client.send(new CopyObjectCommand({
-    Bucket: bucketName,
-    Key: destinationKey,
-    CopySource: `${bucketName}/${sourceKey.split("/").map(encodeURIComponent).join("/")}`,
-  }), { abortSignal: AbortSignal.timeout(30000) });
-  return getR2PublicUrl(destinationKey);
 }
 
 export async function uploadToR2(
@@ -174,8 +156,7 @@ export async function getSignedUrlFromR2(key: string, expiresIn: number = 3600):
 export async function getPresignedUploadUrl(
   key: string,
   contentType: string,
-  expiresIn: number = 3600,
-  contentLength?: number,
+  expiresIn: number = 3600
 ): Promise<string> {
   try {
     requireR2Config();
@@ -183,7 +164,6 @@ export async function getPresignedUploadUrl(
       Bucket: bucketName,
       Key: key,
       ContentType: contentType,
-      ContentLength: contentLength,
     });
     return await getSignedUrl(s3Client, command, { expiresIn });
   } catch (error) {

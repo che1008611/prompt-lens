@@ -1,17 +1,20 @@
-import { and, eq, lt, sql } from "drizzle-orm";
-import { commercialTasks, db, operationLogs, trialAnalysisReservations, trialAnalysisUsage, user } from "@/lib/db";
-import { randomUUID } from "node:crypto";
+import { and, count, desc, eq, sql } from "drizzle-orm";
+import { db, operationLogs, user, userApiKeys } from "@/lib/db";
+import { decryptApiKey, isValidEncryptedKey } from "@/lib/utils/encryption";
+
+type AnalyzeProvider = "zhipu" | "gemini" | "openrouter" | "kie";
+export type AnalyzeApiKeySource = "user" | "platform";
+type UserRole = "user" | "admin";
 
 const DEFAULT_TRIAL_LIMIT = 2;
 
 export class TrialQuotaError extends Error {
-  status = 402;
   limit: number;
   used: number;
   remaining: number;
 
   constructor(limit: number, used: number) {
-    super(`Trial quota used up. Each user can try ${limit} video analysis actions.`);
+    super(`Trial quota used up. Each user can analyze videos ${limit} times with the platform API key.`);
     this.name = "TrialQuotaError";
     this.limit = limit;
     this.used = used;
@@ -24,74 +27,87 @@ function getTrialLimit() {
   return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : DEFAULT_TRIAL_LIMIT;
 }
 
+export function decodeAnalyzeApiKey(storedApiKey: string): string | null {
+  const trimmed = storedApiKey.trim();
+  if (!trimmed) return null;
+  if (!isValidEncryptedKey(trimmed)) return trimmed;
+
+  try {
+    return decryptApiKey(trimmed).trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+async function hasUsableUserAnalyzeApiKey(userId: string, provider: AnalyzeProvider) {
+  const records = await db.query.userApiKeys.findMany({
+    where: and(
+      eq(userApiKeys.userId, userId),
+      eq(userApiKeys.provider, provider),
+      eq(userApiKeys.isActive, true),
+    ),
+    orderBy: [desc(userApiKeys.updatedAt), desc(userApiKeys.createdAt)],
+  });
+
+  return records.some((record) => Boolean(decodeAnalyzeApiKey(record.apiKey)));
+}
+
+export async function getUsableUserAnalyzeApiKeyProvider(
+  userId: string,
+  provider: AnalyzeProvider,
+): Promise<AnalyzeProvider | null> {
+  return await hasUsableUserAnalyzeApiKey(userId, provider) ? provider : null;
+}
+
+async function getPlatformAnalyzeUsage(userId: string) {
+  const platformLogRows = await db
+    .select({ count: count() })
+    .from(operationLogs)
+    .where(
+      and(
+        eq(operationLogs.userId, userId),
+        eq(operationLogs.action, "analysis.complete"),
+        sql`(${operationLogs.metadata}->>'apiKeySource' = 'platform' OR ${operationLogs.metadata}->>'apiKeySource' IS NULL)`,
+      ),
+    );
+
+  return platformLogRows[0]?.count || 0;
+}
+
+export function resolveTrialAccess(role: UserRole, used: number, limit: number) {
+  if (role === "admin") {
+    return {
+      limit,
+      used: 0,
+      remaining: Number.POSITIVE_INFINITY,
+      isAdmin: true,
+      hasOwnApiKey: false,
+      apiKeySource: "platform" as AnalyzeApiKeySource,
+    };
+  }
+
+  return {
+    limit,
+    used,
+    remaining: Math.max(0, limit - used),
+    isAdmin: false,
+    hasOwnApiKey: false,
+    apiKeySource: "platform" as AnalyzeApiKeySource,
+  };
+}
+
 export async function getUserTrialUsage(userId: string) {
   const limit = getTrialLimit();
   const currentUser = await db.query.user.findFirst({ where: eq(user.id, userId) });
-  if (!currentUser || currentUser.isAnonymous || !currentUser.emailVerified || currentUser.banned) {
-    throw new Error("VERIFIED_ACCOUNT_REQUIRED");
-  }
+  if (currentUser?.role === "admin") return resolveTrialAccess("admin", 0, limit);
 
-  await expireTrialReservations(userId);
-  const usage = await db.query.trialAnalysisUsage.findFirst({ where: eq(trialAnalysisUsage.userId, userId) });
-  if (usage) return { limit, used: usage.used, remaining: Math.max(0, limit - usage.used), isAdmin: false };
-
-  // V2 grants every account a fresh allowance, independent of pre-V2 analysis logs.
-  return { limit, used: 0, remaining: limit, isAdmin: false };
-}
-
-export async function reserveTrialAnalysis(userId: string, taskKey: string = randomUUID()) {
-  const quota = await getUserTrialUsage(userId);
-  return db.transaction(async (tx) => {
-    await tx.insert(trialAnalysisUsage).values({ userId, used: quota.used }).onConflictDoNothing();
-    const [usage] = await tx.select().from(trialAnalysisUsage).where(eq(trialAnalysisUsage.userId, userId)).for("update");
-    const [existing] = await tx.select().from(trialAnalysisReservations).where(and(eq(trialAnalysisReservations.userId, userId), eq(trialAnalysisReservations.taskKey, taskKey)));
-    if (existing) {
-      if (existing.state === "released") throw new Error("TRIAL_TASK_ALREADY_RELEASED");
-      return existing.id;
-    }
-    if (usage.used >= quota.limit) throw new TrialQuotaError(quota.limit, usage.used);
-    const [reservation] = await tx.insert(trialAnalysisReservations).values({ userId, taskKey, expiresAt: new Date(Date.now() + 30 * 60_000) }).returning();
-    await tx.update(trialAnalysisUsage).set({ used: usage.used + 1, updatedAt: new Date() }).where(eq(trialAnalysisUsage.userId, userId));
-    return reservation.id;
-  });
-}
-
-export async function completeTrialAnalysis(reservationId: string | null) {
-  if (!reservationId) return;
-  const [reservation] = await db.update(trialAnalysisReservations).set({ state: "completed" })
-    .where(and(eq(trialAnalysisReservations.id, reservationId), eq(trialAnalysisReservations.state, "pending"), sql`${trialAnalysisReservations.expiresAt} > now()`)).returning();
-  if (!reservation) {
-    const existing = await db.query.trialAnalysisReservations.findFirst({ where: eq(trialAnalysisReservations.id, reservationId) });
-    if (existing?.state !== "completed") throw new Error("TRIAL_RESERVATION_EXPIRED");
-  }
-}
-
-export async function releaseTrialAnalysis(reservationId: string) {
-  await db.transaction(async (tx) => {
-    const [released] = await tx.update(trialAnalysisReservations).set({ state: "released" })
-      .where(and(eq(trialAnalysisReservations.id, reservationId), eq(trialAnalysisReservations.state, "pending"))).returning();
-    if (released) await tx.update(trialAnalysisUsage).set({ used: sql`greatest(0, ${trialAnalysisUsage.used} - 1)`, updatedAt: new Date() }).where(eq(trialAnalysisUsage.userId, released.userId));
-  });
-}
-
-export async function expireTrialReservations(userId?: string) {
-  const expired = await db.select().from(trialAnalysisReservations).where(and(
-    eq(trialAnalysisReservations.state, "pending"), lt(trialAnalysisReservations.expiresAt, new Date()),
-    userId ? eq(trialAnalysisReservations.userId, userId) : undefined,
-  )).limit(100);
-  for (const reservation of expired) {
-    const [delivered] = await db.select({ id: operationLogs.id }).from(operationLogs).where(and(eq(operationLogs.userId, reservation.userId), eq(operationLogs.action, "analysis.complete"), sql`${operationLogs.metadata}->>'trialReservationId' = ${reservation.id}`)).limit(1);
-    const taskId = reservation.taskKey.startsWith("analysis:") ? reservation.taskKey.slice("analysis:".length) : null;
-    const task = taskId ? await db.query.commercialTasks.findFirst({ where: and(eq(commercialTasks.id, taskId), eq(commercialTasks.userId, reservation.userId)) }) : null;
-    if (delivered || Number((task?.result as { successful?: number } | undefined)?.successful || 0) > 0) {
-      await db.update(trialAnalysisReservations).set({ state: "completed" }).where(and(eq(trialAnalysisReservations.id, reservation.id), eq(trialAnalysisReservations.state, "pending")));
-    } else await releaseTrialAnalysis(reservation.id);
-  }
+  const used = await getPlatformAnalyzeUsage(userId);
+  return resolveTrialAccess("user", used, limit);
 }
 
 export async function assertTrialQuota(userId: string) {
   const quota = await getUserTrialUsage(userId);
-  if (quota.used >= quota.limit) {
+  if (!quota.isAdmin && quota.used >= quota.limit) {
     throw new TrialQuotaError(quota.limit, quota.used);
   }
   return quota;
@@ -100,7 +116,7 @@ export async function assertTrialQuota(userId: string) {
 export function trialQuotaResponse(error: unknown) {
   if (!(error instanceof TrialQuotaError)) return null;
   return {
-    error: "你的两次免费视频分析试用已用完。请在设置中配置自己的 KIE API Key，或购买支持视频分析的积分包。",
+    error: "您的平台免费视频分析额度已经用完。每个账号最多可使用平台 KIE Key 免费分析 2 次视频。配置自己的 KIE API Key 后可以继续使用。",
     code: "TRIAL_QUOTA_EXCEEDED",
     limit: error.limit,
     used: error.used,

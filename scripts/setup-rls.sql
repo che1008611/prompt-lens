@@ -1,38 +1,48 @@
--- Application data is accessible only through the privileged server connection.
-DO $security$
-DECLARE
-  app_table text;
-  api_role text;
-  policy_name text;
-BEGIN
-  FOREACH app_table IN ARRAY ARRAY[
-    'user','session','account','verification','user_api_keys','analysis_history',
-    'operation_logs','daily_visits','audio_analysis','video_clip','video_generation',
-    'user_credits','credit_ledger','payment_orders','agent_runs','agent_steps',
-    'agent_tool_calls','agent_artifacts','projects','project_versions','reference_videos',
-    'video_scenes','scene_versions','workflow_jobs','project_assets','commercial_wallets',
-    'commercial_reservations','commercial_ledger','commercial_lots','commercial_allocations',
-    'commercial_refunds','commercial_tasks','trial_analysis_usage','trial_analysis_reservations',
-    'api_rate_limits','media_cleanup_jobs'
-  ] LOOP
-    IF to_regclass(format('public.%I', app_table)) IS NULL THEN CONTINUE; END IF;
-    EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', app_table);
-    FOR policy_name IN SELECT policyname FROM pg_policies
-      WHERE schemaname = 'public' AND tablename = app_table
-    LOOP
-      EXECUTE format('DROP POLICY %I ON public.%I', policy_name, app_table);
-    END LOOP;
-    EXECUTE format('REVOKE ALL PRIVILEGES ON TABLE public.%I FROM PUBLIC', app_table);
-    FOREACH api_role IN ARRAY ARRAY['anon','authenticated'] LOOP
-      IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = api_role) THEN
-        EXECUTE format('REVOKE ALL PRIVILEGES ON TABLE public.%I FROM %I', app_table, api_role);
-      END IF;
-    END LOOP;
-  END LOOP;
-  FOREACH api_role IN ARRAY ARRAY['anon','authenticated'] LOOP
-    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = api_role) THEN
-      EXECUTE format('ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM %I', api_role);
-    END IF;
-  END LOOP;
-END
-$security$;
+ALTER TABLE "user" ENABLE ROW LEVEL SECURITY;
+ALTER TABLE "session" ENABLE ROW LEVEL SECURITY;
+ALTER TABLE "account" ENABLE ROW LEVEL SECURITY;
+ALTER TABLE "verification" ENABLE ROW LEVEL SECURITY;
+ALTER TABLE "user_api_keys" ENABLE ROW LEVEL SECURITY;
+ALTER TABLE "analysis_history" ENABLE ROW LEVEL SECURITY;
+ALTER TABLE "operation_logs" ENABLE ROW LEVEL SECURITY;
+ALTER TABLE "audio_analysis" ENABLE ROW LEVEL SECURITY;
+ALTER TABLE "video_clip" ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "Users can view own data" ON "user";
+CREATE POLICY "Users can view own data" ON "user" FOR SELECT USING (auth.uid() = id);
+
+DROP POLICY IF EXISTS "Users can update own data" ON "user";
+CREATE POLICY "Users can update own data" ON "user" FOR UPDATE USING (auth.uid() = id);
+
+DROP POLICY IF EXISTS "Users can use own session" ON "session";
+CREATE POLICY "Users can use own session" ON "session" FOR ALL USING (auth.uid() = userId);
+
+DROP POLICY IF EXISTS "Users can manage own account" ON "account";
+CREATE POLICY "Users can manage own account" ON "account" FOR ALL USING (auth.uid() = userId);
+
+DROP POLICY IF EXISTS "Verification system only" ON "verification";
+CREATE POLICY "Verification system only" ON "verification" FOR ALL USING (true);
+
+DROP POLICY IF EXISTS "Users can manage own api keys" ON "user_api_keys";
+CREATE POLICY "Users can manage own api keys" ON "user_api_keys" FOR ALL USING (auth.uid() = user_id);
+
+DROP POLICY IF EXISTS "Users can manage own history" ON "analysis_history";
+CREATE POLICY "Users can manage own history" ON "analysis_history" FOR ALL USING (auth.uid() = user_id);
+
+DROP POLICY IF EXISTS "Users can view own logs" ON "operation_logs";
+CREATE POLICY "Users can view own logs" ON "operation_logs" FOR SELECT USING (auth.uid() = user_id);
+
+DROP POLICY IF EXISTS "Admins can view all logs" ON "operation_logs";
+CREATE POLICY "Admins can view all logs" ON "operation_logs" FOR SELECT USING (EXISTS (SELECT 1 FROM "user" WHERE id = auth.uid() AND role = 'admin'));
+
+DROP POLICY IF EXISTS "Admins can view all users" ON "user";
+CREATE POLICY "Admins can view all users" ON "user" FOR SELECT USING (EXISTS (SELECT 1 FROM "user" WHERE id = auth.uid() AND role = 'admin'));
+
+DROP POLICY IF EXISTS "Admins can view all accounts" ON "account";
+CREATE POLICY "Admins can view all accounts" ON "account" FOR SELECT USING (EXISTS (SELECT 1 FROM "user" WHERE id = auth.uid() AND role = 'admin'));
+
+DROP POLICY IF EXISTS "Users can manage own audio analysis" ON "audio_analysis";
+CREATE POLICY "Users can manage own audio analysis" ON "audio_analysis" FOR ALL USING (auth.uid() = user_id);
+
+DROP POLICY IF EXISTS "Users can manage own video clips" ON "video_clip";
+CREATE POLICY "Users can manage own video clips" ON "video_clip" FOR ALL USING (auth.uid() = user_id);

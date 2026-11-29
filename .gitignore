@@ -1,84 +1,40 @@
-# Dependencies
-node_modules/
+# ---------- 密钥 / 本地环境 ----------
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+secrets/
+config/local.*
 
-# Build
+# ---------- Node ----------
+node_modules/
 .next/
 out/
-build/
 dist/
+build/
+*.tsbuildinfo
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
 
-# Environment
-.env
-.env.local
-.env*.local
+# ---------- 测试 / 缓存 ----------
+coverage/
+htmlcov/
+.pytest_cache/
+.cache/
+tmp/
+temp/
+*.log
 
-# IDE
-.idea/
-.vscode/
-*.swp
-*.swo
+# ---------- 生成物 ----------
+public/edited/
+public/uploads/
+*.zip
 
-# OS
+# ---------- 系统 / IDE ----------
 .DS_Store
 Thumbs.db
-
-# Logs
-*.log
-npm-debug.log*
-
-# Local assistant instructions
-[Cc][Ll][Aa][Uu][Dd][Ee].[Mm][Dd]
-[Aa][Gg][Ee][Nn][Tt].[Mm][Dd]
-[Aa][Gg][Ee][Nn][Tt][Ss].[Mm][Dd]
-[Pp][Rr][Oo][Mm][Pp][Tt]-[Aa][Nn][Aa][Ll][Yy][Zz][Ee][Rr]-[Tt][Uu][Tt][Oo][Rr][Ii][Aa][Ll].[Mm][Dd]
-
-# Local tool caches
-.cache/
-.pytest_cache/
-.turbo/
-
-# Test
-coverage/
-playwright-report/
-test-results/
-
-# Temp
-temp_*/
-temp/
-nul/
-tmp-*.png
-tmp-*.jpg
-__pycache__/
-*.pyc
-
-# Local runtime state
-.data/
-.omc/
-*.tsbuildinfo
-
-# Local visual QA captures
-dashboard-*.png
-demo.gif
-tmp/
-screenshots/
-public/remotion/landing-ad/preview-frame-*.png
-public/remotion/landing-ad/prompt-lens-core-workflow-frame-*.png
-docs/reference/gamma-agent-composer-reference.png
-
-# Local Remotion drafts and recording references
-public/remotion/landing-ad/analysis-shot-*.jpg
-public/remotion/landing-ad/prompt-lens-analysis-motion-v3.mp4
-public/remotion/landing-ad/prompt-lens-analysis-motion-v4.mp4
-public/remotion/landing-ad/prompt-lens-analysis-only-v2.mp4
-public/remotion/landing-ad/prompt-lens-remix-comparison-demo.mp4
-public/remotion/landing-ad/prompt-lens-remix-focus-v5.mp4
-public/remotion/landing-ad/prompt-lens-remix-gamma-v2.mp4
-public/remotion/landing-ad/prompt-lens-remix-gamma-v3.mp4
-public/remotion/landing-ad/prompt-lens-rewrite-v1.mp4
-public/remotion/landing-ad/prompt-lens-rewrite-v2.mp4
-public/remotion/landing-ad/prompt-lens-rewrite-v3.mp4
-public/remotion/remix-flow/screen-flow.mp4
-.vercel
-
-# Local promotional film; publish to media hosting separately for production.
-public/brand-video/
+.idea/
+.vscode/

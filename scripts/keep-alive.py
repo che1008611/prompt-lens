@@ -4,21 +4,21 @@
 import os
 import requests
 
-# Database URL from user
-DATABASE_URL = "postgresql://postgres:[YOUR-PASSWORD]@db.vxlwqiohliynbtjwivte.supabase.co:5432/postgres"
+# Database URL from environment
+DATABASE_URL = os.environ.get("DATABASE_URL", "")
 
 def keep_alive():
     """Execute a simple query to keep database active"""
     try:
         # Extract project ref from database URL
-        # Format: postgresql://postgres:password@db.{project-ref}.supabase.co:5432/postgres
+        # Format: postgresql://USER:PASSWORD@HOST:5432/DB
         import urllib.parse
 
         url = DATABASE_URL.split('?')[0]
         parsed = urllib.parse.urlparse(url)
 
-        # Extract project ref from hostname: db.vxlwqiohliynbtjwivte.supabase.co
-        # The ref is: vxlwqiohliynbtjwivte
+        # Extract project ref from hostname: db.{project-ref}.supabase.co
+        # The ref is the first label of the database hostname
         project_ref = parsed.hostname.split('.')[1] if parsed.hostname.startswith('db.') else None
 
         print(f"Project ref: {project_ref}")
@@ -30,7 +30,7 @@ def keep_alive():
         response = requests.get(
             f"{base_url}/rest/v1/",
             headers={
-                'apikey': 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZS1kZW1oIiwicm9sZSI6ImFub24iLCJleHAiOjE5ODM4MTI5OTZ9.CRXP1A7WOeoJeXxjNiz43cQwG7Rc11qnMXll1trbHOk'
+                'apikey': os.environ.get("SUPABASE_ANON_KEY", "")
             },
             timeout=10
         )

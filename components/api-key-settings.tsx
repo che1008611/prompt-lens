@@ -1,85 +1,217 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import Image from "next/image";
-import { ArrowUpRight, Check, KeyRound } from "lucide-react";
-import { useTranslations } from "next-intl";
+import { useState, useEffect } from "react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
-import { INFISTAR_REGISTRATION_URL, KIE_REGISTRATION_URL, MODEL_VERIFICATION_URL, USER_PROVIDERS, type UserProvider } from "@/lib/ai/providers";
+import { useTranslations } from "next-intl";
 
-type ApiKey = { id: string; provider: UserProvider; isActive: boolean; apiKey: string; decryptError?: boolean };
-type Notice = { type: "success" | "error"; text: string };
+interface ApiKey {
+  id: string;
+  provider: string;
+  isActive: boolean;
+  createdAt: string;
+  apiKey: string;
+}
 
 export function ApiKeySettings() {
   const t = useTranslations("settings");
   const [loading, setLoading] = useState(true);
-  const [keys, setKeys] = useState<ApiKey[]>([]);
-  const [preferred, setPreferred] = useState<UserProvider | null>(null);
-  const [drafts, setDrafts] = useState<Record<UserProvider, string>>({ infistar: "", kie: "" });
-  const [busy, setBusy] = useState<string | null>(null);
-  const [notices, setNotices] = useState<Partial<Record<UserProvider | "global", Notice>>>({});
-  const notify = (provider: UserProvider | "global", notice: Notice) => setNotices(value => ({ ...value, [provider]: notice }));
-  async function refresh() {
-    const response = await fetch("/api/settings/api-key", { cache: "no-store" });
-    if (!response.ok) throw new Error(t("loadFailed"));
-    const body = await response.json();
-    setKeys(body.apiKeys || []); setPreferred(body.preferredProvider || null);
-  }
+  const [saving, setSaving] = useState(false);
+  const [apiKeys, setApiKeys] = useState<ApiKey[]>([]);
+  const [apiKey, setApiKey] = useState("");
+  const [message, setMessage] = useState<{ type: "success" | "error"; text: string } | null>(null);
+
   useEffect(() => {
-    void refresh().catch(() => notify("global", { type: "error", text: t("loadFailed") })).finally(() => setLoading(false));
-    // Configuration is loaded when the settings panel mounts.
+    fetchApiKeys();
   }, []);
-  async function action(provider: UserProvider, kind: "save" | "prefer" | "delete", id?: string) {
-    const apiKey = drafts[provider].trim();
-    if (kind === "save" && !apiKey) { notify(provider, { type: "error", text: t("apiKeyRequired") }); return; }
-    if (kind === "delete" && !window.confirm(t("deleteConfirm"))) return;
-    setBusy(`${provider}:${kind}`); setNotices(value => ({ ...value, [provider]: undefined }));
+
+  const fetchApiKeys = async () => {
+    setLoading(true);
     try {
-      const response = await fetch(`/api/settings/api-key${kind === "delete" ? `?id=${encodeURIComponent(id!)}` : ""}`, {
-        method: kind === "delete" ? "DELETE" : kind === "prefer" ? "PATCH" : "POST",
+      const res = await fetch("/api/settings/api-key");
+      const data = await res.json();
+      setApiKeys(data.apiKeys || []);
+    } catch (error) {
+      console.error("Failed to fetch API keys:", error);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const saveApiKey = async () => {
+    if (!apiKey.trim()) {
+      setMessage({ type: "error", text: t("apiKeyRequired") });
+      return;
+    }
+
+    setSaving(true);
+    setMessage(null);
+
+    try {
+      const res = await fetch("/api/settings/api-key", {
+        method: "POST",
         headers: { "Content-Type": "application/json" },
-        ...(kind === "delete" ? {} : { body: JSON.stringify({ provider, ...(kind === "save" ? { apiKey } : {}) }) }),
+        body: JSON.stringify({ provider: "kie", apiKey: apiKey.trim() }),
       });
-      const body = await response.json();
-      if (!response.ok) throw new Error(body.code === "KEY_VALIDATION_FAILED" ? t("keyValidationFailed") : body.code === "KEY_SAVE_RATE_LIMITED" ? t("saveRateLimited") : body.error || t("saveFailed"));
-      if (kind === "save") setDrafts(value => ({ ...value, [provider]: "" }));
-      await refresh(); window.dispatchEvent(new Event("promptlens:provider-change"));
-      notify(provider, { type: "success", text: t(kind === "prefer" ? "preferenceSaved" : kind === "delete" ? "deleted" : "saveSuccess") });
-    } catch (error) { notify(provider, { type: "error", text: error instanceof Error ? error.message : t("saveFailed") }); }
-    finally { setBusy(null); }
-  }
-  return <div className="space-y-6">
-    <div className="max-w-2xl"><h2 className="text-xl font-semibold text-[var(--color-text-primary)]" style={{ fontFamily: "var(--font-heading)" }}>{t("apiKey")}</h2><p className="mt-2 text-sm leading-6 text-[var(--color-text-secondary)]">{t("addDesc")}</p></div>
-    {notices.global && <p role="alert" className="text-sm text-[var(--color-error)]">{notices.global.text}</p>}
-    {USER_PROVIDERS.map(provider => {
-      const saved = keys.filter(key => key.provider === provider);
-      const key = saved[0]; const current = preferred === provider;
-      const name = provider === "infistar" ? "无限星河 Infistar" : "KIE";
-      const notice = notices[provider];
-      return <Card key={provider} className={`overflow-hidden bg-[var(--color-bg-raised)] ${provider === "infistar" ? "border-[var(--color-accent-orange)]/35" : "border-[var(--color-border-default)]"}`}>
-        <CardHeader className="gap-3">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-3"><Image src={provider === "infistar" ? "/partners/infistar-logo.jpg" : "/partners/kie-logo.png"} alt="" width={44} height={44} className="h-11 w-11 shrink-0 rounded-xl object-contain" /><CardTitle className="text-lg" style={{ fontFamily: "var(--font-heading)" }}>{name}</CardTitle>{provider === "infistar" && <span className="rounded-md bg-orange-100 px-2 py-1 text-xs font-medium text-orange-800">{t("recommended")}</span>}</div>
-            {current && <span className="inline-flex items-center gap-1 text-xs font-medium text-[var(--color-success)]"><Check size={14} />{t("preferred")}</span>}
-          </div>
-          <CardDescription className="leading-6">{t(provider === "infistar" ? "infistarDesc" : "kieDesc")}</CardDescription>
-          <a href={provider === "infistar" ? INFISTAR_REGISTRATION_URL : KIE_REGISTRATION_URL} target="_blank" rel="noopener noreferrer sponsored" className="inline-flex w-fit items-center gap-1 text-sm font-medium text-[var(--color-accent-orange)] hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4">{t(provider === "infistar" ? "infistarRegister" : "kieRegister")}<ArrowUpRight size={15} /></a>
+
+      if (res.ok) {
+        setMessage({ type: "success", text: t("saveSuccess") });
+        setApiKey("");
+        fetchApiKeys();
+      } else {
+        const data = await res.json();
+        setMessage({ type: "error", text: data.error || t("saveFailed") });
+      }
+    } catch (error) {
+      setMessage({ type: "error", text: t("saveFailed") });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const deleteApiKey = async (id: string) => {
+    if (!confirm(t("deleteConfirm"))) return;
+
+    try {
+      const res = await fetch(`/api/settings/api-key?id=${id}`, {
+        method: "DELETE",
+      });
+
+      if (res.ok) {
+        fetchApiKeys();
+      }
+    } catch (error) {
+      console.error("Failed to delete API key:", error);
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      {/* 添加 API Key */}
+      <Card className="bg-[#F5F3EC] border-[#D8D5CC]">
+        <CardHeader>
+          <CardTitle style={{ fontFamily: 'var(--font-display)' }}>{t("addApiKey")}</CardTitle>
+          <CardDescription>
+            {t("addDesc")}
+          </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
-          {loading ? <div className="flex items-center gap-2 text-sm text-[var(--color-text-muted)]"><Spinner size="sm" />{t("loadingKeys")}</div> : key && <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--color-border-default)] bg-[var(--color-bg-base)] px-4 py-3">
-            <div className="flex items-center gap-2 text-sm"><KeyRound size={16} className="text-[var(--color-text-muted)]" /><span className="font-mono">{key.apiKey}</span>{key.decryptError && <span className="text-xs text-[var(--color-error)]">{t("resaveRequired")}</span>}</div>
-            <div className="flex flex-wrap gap-2">{!current && !key.decryptError && <Button size="sm" variant="outline" disabled={Boolean(busy)} onClick={() => void action(provider, "prefer")}>{t("setPreferred")}</Button>}{saved.map(record => <Button key={record.id} size="sm" variant="ghost" disabled={Boolean(busy)} onClick={() => void action(provider, "delete", record.id)} aria-label={`${t("delete")} ${name} ${record.apiKey}`}>{t("delete")}</Button>)}</div>
-          </div>}
-          <label htmlFor={`key-${provider}`} className="block text-sm font-medium text-[var(--color-text-primary)]">{key ? t("replaceKey") : t("enterApiKey")}</label>
-          <div className="flex flex-col gap-2 sm:flex-row"><Input id={`key-${provider}`} type="password" autoComplete="off" spellCheck={false} value={drafts[provider]} onChange={event => setDrafts(value => ({ ...value, [provider]: event.target.value }))} placeholder={t(provider === "infistar" ? "placeholderInfistar" : "placeholderKie")} disabled={loading || Boolean(busy)} className="min-w-0 flex-1 bg-[var(--color-bg-base)]" /><Button className="bg-[var(--color-accent-orange)] hover:bg-[var(--color-accent-orange-hover)] sm:shrink-0" disabled={loading || Boolean(busy) || !drafts[provider].trim()} onClick={() => void action(provider, "save")}>{busy === `${provider}:save` ? <><Spinner size="sm" />{t("validatingAndSaving")}</> : t("saveApiKey")}</Button></div>
-          {notice && <p role={notice.type === "error" ? "alert" : "status"} className={`rounded-lg px-3 py-2 text-sm ${notice.type === "error" ? "bg-[var(--color-error)]/10 text-[var(--color-error)]" : "bg-[var(--color-success)]/10 text-[var(--color-success)]"}`}>{notice.text}</p>}
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div>
+              <label className="text-sm font-medium text-[#141413] block mb-2">{t("provider")}</label>
+              <div className="flex h-10 items-center rounded-lg border border-[#C8C4BC] bg-white px-3 text-sm text-[#141413]">
+                {t("providerKie")}
+              </div>
+            </div>
+            <div className="md:col-span-2">
+              <label className="text-sm font-medium text-[#141413] block mb-2">API Key</label>
+              <div className="flex gap-2">
+                <Input
+                  type="password"
+                  value={apiKey}
+                  onChange={(e) => setApiKey(e.target.value)}
+                  placeholder={t("placeholderKie")}
+                  className="bg-white"
+                />
+                <Button onClick={saveApiKey} disabled={saving} className="bg-[#D97757] hover:bg-[#C96848]">
+                  {saving ? <Spinner size="sm" /> : t("saveApiKey")}
+                </Button>
+              </div>
+            </div>
+          </div>
+
+          {message && (
+            <div
+              className={`p-3 rounded-lg ${
+                message.type === "success"
+                  ? "bg-[#5B8C5A]/10 text-[#5B8C5A]"
+                  : "bg-[#C0453A]/10 text-[#C0453A]"
+              }`}
+            >
+              {message.text}
+            </div>
+          )}
         </CardContent>
-      </Card>;
-    })}
-    <a href={MODEL_VERIFICATION_URL} target="_blank" rel="noopener noreferrer" className="group flex items-start justify-between gap-4 rounded-xl border border-[var(--color-border-default)] bg-[var(--color-bg-raised)] p-5 transition-colors hover:border-[var(--color-accent-orange)] focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-4"><div className="flex gap-3"><Image src="/partners/mozhenzhen-logo.png" alt="" width={44} height={44} className="h-11 w-11 shrink-0 rounded-xl object-contain" /><div><h3 className="font-medium text-[var(--color-text-primary)]">{t("verificationTitle")}</h3><p className="mt-1 text-sm leading-6 text-[var(--color-text-secondary)]">{t("verificationDesc")}</p></div></div><ArrowUpRight aria-hidden="true" size={18} className="shrink-0 text-[var(--color-text-muted)] group-hover:text-[var(--color-accent-orange)]" /></a>
-    <Card className="border-[var(--color-border-default)] bg-[var(--color-bg-raised)]"><CardHeader><CardTitle className="text-base">{t("providerDocs")}</CardTitle></CardHeader><CardContent className="space-y-5 text-sm leading-6 text-[var(--color-text-secondary)]">{["routing", "trial", "storage"].map(section => <div key={section}><h3 className="font-medium text-[var(--color-text-primary)]">{t(`${section}Title`)}</h3><p className="mt-1">{t(`${section}Desc`)}</p></div>)}</CardContent></Card>
-  </div>;
+      </Card>
+
+      {/* 已保存的 API Key */}
+      <Card className="bg-[#F5F3EC] border-[#D8D5CC]">
+        <CardHeader>
+          <CardTitle style={{ fontFamily: 'var(--font-display)' }}>{t("savedKeys")}</CardTitle>
+          <CardDescription>{t("savedDesc")}</CardDescription>
+        </CardHeader>
+        <CardContent>
+          {loading ? (
+            <div className="flex justify-center py-8">
+              <Spinner />
+            </div>
+          ) : apiKeys.length === 0 ? (
+            <p className="text-center text-[#9C9890] py-8">
+              {t("noKeys")}
+            </p>
+          ) : (
+            <div className="space-y-2">
+              {apiKeys.map((key) => (
+                <div
+                  key={key.id}
+                  className="flex items-center justify-between p-4 border border-[#D8D5CC] rounded-xl bg-white"
+                >
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <span className="font-medium text-[#141413]" style={{ fontFamily: 'var(--font-heading)' }}>
+                        {t("kieName")}
+                      </span>
+                      {key.isActive && (
+                        <span className="text-xs bg-[#5B8C5A]/10 text-[#5B8C5A] px-2 py-0.5 rounded">
+                          {t("active")}
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-sm text-[#6B6860] mt-1 font-mono">{key.apiKey}</p>
+                    <p className="text-xs text-[#9C9890] mt-1">
+                      {t("addedAt", { date: new Date(key.createdAt).toLocaleDateString("zh-CN") })}
+                    </p>
+                  </div>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => deleteApiKey(key.id)}
+                    className="border-[#C8C4BC] text-[#6B6860] hover:text-[#C0453A] hover:border-[#C0453A]"
+                  >
+                    {t("delete")}
+                  </Button>
+                </div>
+              ))}
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* API 提供商说明 */}
+      <Card className="bg-[#F5F3EC] border-[#D8D5CC]">
+        <CardHeader>
+          <CardTitle style={{ fontFamily: 'var(--font-display)' }}>{t("providerDocs")}</CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-6">
+          <div>
+            <h4 className="font-medium text-[#141413]" style={{ fontFamily: 'var(--font-heading)' }}>{t("kieName")}</h4>
+            <p className="text-sm text-[#6B6860] mt-2 leading-relaxed">
+              {t("kieDesc")}{" "}
+              <a
+                href="https://api.kie.ai"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-[#D97757] hover:underline"
+              >
+                {t("kieLink")}
+              </a>{" "}
+              {t("kieGetKey")}
+            </p>
+          </div>
+        </CardContent>
+      </Card>
+    </div>
+  );
 }
